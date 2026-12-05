@@ -21,7 +21,7 @@ export function Login({ onLogin }: { onLogin: (account: Account) => void }) {
     <Suspense fallback={null}><SplatField shape={registering ? "scene" : "room"} className="auth-field" /></Suspense>
     <aside className="auth-intro">
       <div className="auth-intro-brand"><Icon name="cube" /><div>Digital Studio<small>3D workspaces</small></div></div>
-      <div className="auth-intro-copy"><h2>Real spaces.<br />New perspectives.</h2><p>Capture a room, import a Gaussian scene, and explore it in 3D.</p></div>
+      <div className="auth-intro-copy"><h2>Real spaces.<br />New perspectives.</h2><p>Capture a room, import a Gaussian scene, and explore it in 3D.</p><a className="auth-about-link" href="#about"><Icon name="play" />Watch what it does</a></div>
       <div className="auth-intro-features"><span><Icon name="camera" />Capture</span><span><Icon name="layers" />Import</span><span><Icon name="eye" />Explore</span></div>
     </aside>
     <section className="auth-form-panel"><form className="auth-card" aria-busy={busy} onSubmit={async event => {

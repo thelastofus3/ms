@@ -2,20 +2,20 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 
 export type SplatShape = "room" | "capture" | "figure" | "scene";
-type Cloud = { positions: Float32Array; colors: Float32Array };
-type V3 = [number, number, number];
+export type Cloud = { positions: Float32Array; colors: Float32Array };
+export type V3 = [number, number, number];
 
 // Depth-map spectrum: cyan → violet → magenta → amber.
 const stops: V3[] = [[0.2, 0.9, 1], [0.48, 0.38, 1], [1, 0.31, 0.76], [1, 0.69, 0.29]];
-const spectrum = (t: number): V3 => {
+export const spectrum = (t: number): V3 => {
   const x = Math.min(0.9999, Math.max(0, t)) * (stops.length - 1), i = Math.floor(x), f = x - i, a = stops[i], b = stops[i + 1];
   return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
 };
-const gauss = () => { let u = 0; while (!u) u = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random()); };
+export const gauss = () => { let u = 0; while (!u) u = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random()); };
 
 /** Weighted point samplers; `build` draws exactly `count` points from them. */
-type Sampler = { weight: number; sample: () => { p: V3; c: V3 } };
-function build(count: number, samplers: Sampler[]): Cloud {
+export type Sampler = { weight: number; sample: () => { p: V3; c: V3 } };
+export function build(count: number, samplers: Sampler[]): Cloud {
   const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3);
   const total = samplers.reduce((sum, s) => sum + s.weight, 0);
   let index = 0;
@@ -25,12 +25,12 @@ function build(count: number, samplers: Sampler[]): Cloud {
   });
   return { positions, colors };
 }
-const tint = (c: V3, k: number): V3 => [c[0] * k, c[1] * k, c[2] * k];
+export const tint = (c: V3, k: number): V3 => [c[0] * k, c[1] * k, c[2] * k];
 const rect = (o: V3, u: V3, v: V3, color: (a: number, b: number, p: V3) => V3, weight: number): Sampler => ({ weight, sample: () => {
   const a = Math.random(), b = Math.random(), p: V3 = [o[0] + u[0] * a + v[0] * b, o[1] + u[1] * a + v[1] * b, o[2] + u[2] * a + v[2] * b];
   return { p, c: color(a, b, p) };
 } });
-const box = (center: V3, size: V3, color: V3, weight: number): Sampler => ({ weight, sample: () => {
+export const box = (center: V3, size: V3, color: V3, weight: number): Sampler => ({ weight, sample: () => {
   const areas = [size[1] * size[2], size[0] * size[2], size[0] * size[1]];
   let pick = Math.random() * (areas[0] + areas[1] + areas[2]), axis = 0;
   while (axis < 2 && pick > areas[axis]) pick -= areas[axis++];
@@ -38,7 +38,7 @@ const box = (center: V3, size: V3, color: V3, weight: number): Sampler => ({ wei
   for (let i = 0; i < 3; i++) p[i] = center[i] + (i === axis ? (Math.random() < 0.5 ? -0.5 : 0.5) : Math.random() - 0.5) * size[i];
   return { p, c: tint(color, 0.55 + 0.45 * (p[1] - center[1] + size[1] / 2) / size[1]) };
 } });
-const segment = (a: V3, b: V3, radius: number, color: (t: number, p: V3) => V3, weight: number): Sampler => {
+export const segment = (a: V3, b: V3, radius: number, color: (t: number, p: V3) => V3, weight: number): Sampler => {
   const d = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]), n1 = new THREE.Vector3(1, 0.3, 0.2).cross(d).normalize(), n2 = d.clone().cross(n1).normalize();
   return { weight, sample: () => {
     const t = Math.random(), angle = Math.random() * Math.PI * 2, r = radius * (0.85 + 0.15 * Math.random());
@@ -46,12 +46,12 @@ const segment = (a: V3, b: V3, radius: number, color: (t: number, p: V3) => V3, 
     return { p, c: color(t, p) };
   } };
 };
-const ellipsoid = (center: V3, radii: V3, color: (p: V3) => V3, weight: number): Sampler => ({ weight, sample: () => {
+export const ellipsoid = (center: V3, radii: V3, color: (p: V3) => V3, weight: number): Sampler => ({ weight, sample: () => {
   const v = new THREE.Vector3(gauss(), gauss(), gauss()).normalize(), p: V3 = [center[0] + v.x * radii[0], center[1] + v.y * radii[1], center[2] + v.z * radii[2]];
   return { p, c: color(p) };
 } });
 /** A capture camera drawn as a small frustum looking at `target`. */
-const frustum = (eye: V3, target: V3, color: V3, weight: number): Sampler => {
+export const frustum = (eye: V3, target: V3, color: V3, weight: number): Sampler => {
   const forward = new THREE.Vector3(target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]).normalize(), right = new THREE.Vector3(0, 1, 0).cross(forward).normalize(), up = forward.clone().cross(right);
   const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => new THREE.Vector3(...eye).addScaledVector(forward, 0.2).addScaledVector(right, x * 0.11).addScaledVector(up, y * 0.075));
   const apex = new THREE.Vector3(...eye), edges: [THREE.Vector3, THREE.Vector3][] = corners.flatMap((corner, i) => [[apex, corner], [corner, corners[(i + 1) % 4]]]);
@@ -105,7 +105,7 @@ function scene(count: number): Cloud {
   });
   return build(count, blobs);
 }
-const clouds: Record<SplatShape, (count: number) => Cloud> = { room, capture: n => figure(n, true), figure: n => figure(n, false), scene };
+export const clouds: Record<SplatShape, (count: number) => Cloud> = { room, capture: n => figure(n, true), figure: n => figure(n, false), scene };
 // Where the orbit looks, and how far back it stands, per shape.
 const framing: Record<SplatShape, { y: number; distance: number }> = { room: { y: 1.05, distance: 5.5 }, capture: { y: 0.95, distance: 4.3 }, figure: { y: 0.95, distance: 3.9 }, scene: { y: 0.95, distance: 4.0 } };
 

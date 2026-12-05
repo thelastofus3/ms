@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export type IconName = "cube" | "layers" | "eye" | "camera" | "person" | "images" | "users" | "arrow" | "logout" | "upload";
+export type IconName = "cube" | "layers" | "eye" | "camera" | "person" | "images" | "users" | "arrow" | "logout" | "upload" | "info" | "play" | "pause" | "expand";
 
 const artwork: Record<IconName, ReactNode> = {
   cube: <><path d="m12 3 9 5v8l-9 5-9-5V8z" /><path d="m3 8 9 5 9-5M12 13v8M7.5 5.5l9 5" /></>,
@@ -13,6 +13,10 @@ const artwork: Record<IconName, ReactNode> = {
   arrow: <path d="M5 12h14m-6-6 6 6-6 6" />,
   logout: <><path d="M9 4H4v16h5M9 12h13m-5-5 5 5-5 5" /></>,
   upload: <><path d="M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5" /></>,
+  info: <><circle cx="12" cy="12" r="9" /><path d="M12 11v6M12 7.5v.01" /></>,
+  play: <path d="M7 4.5v15l12.5-7.5z" fill="currentColor" />,
+  pause: <path d="M8 5v14M16 5v14" strokeWidth="2.6" />,
+  expand: <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />,
 };
 
 export function Icon({ name, className }: { name: IconName; className?: string }) {
