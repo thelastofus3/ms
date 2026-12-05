@@ -97,7 +97,7 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
         const delay = Date.now() - started;
         remote = snapshot.cameras.map(camera => {
           const center = camerasRef.current.find(saved => saved.id === camera.cameraId)?.geometry?.center;
-          return { cameraId: camera.cameraId, name: camera.name, people: camera.people, expiresAt: Date.now() + Math.max(0, 3000 - camera.ageMs - delay), center: center && { x: center.x, z: center.z }, height: center && center.y - (scene.navigation?.floorY ?? 0) };
+          return { cameraId: camera.cameraId, name: camera.name, people: camera.people, expiresAt: Date.now() + Math.max(0, 3000 - camera.ageMs - delay), capturedAt: Date.now() - camera.ageMs - delay, center: center && { x: center.x, z: center.z }, height: center && center.y - (scene.navigation?.floorY ?? 0) };
         });
         lastSuccess = Date.now();
       } catch (e) { if (!active) return; failure = e instanceof Error ? e.message : String(e); }

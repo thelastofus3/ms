@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Navigation, Point } from "../types";
-import { locateBox, locatePerson, withinBoundary } from "./positioning";
+import { feetToHips, locateBox, locatePerson, withinBoundary } from "./positioning";
 import { HOLD_MS, PersonTracker } from "./tracker";
 import type { CameraCalibration, ImageDetection, PoseLandmark } from "./types";
 
@@ -271,5 +271,65 @@ describe("PersonTracker with head-only people", () => {
       expect(people).toHaveLength(1); ids.add(people[0].id);
     });
     expect([...ids]).toEqual(["1"]);
+  });
+});
+
+describe("PersonTracker motion", () => {
+  it("follows a walking person without falling behind", () => {
+    const tracker = new PersonTracker();
+    let last: ReturnType<PersonTracker["update"]> = [];
+    for (let i = 0; i < 12; i++) {
+      const x = -1 + i * 0.3, pose = hidden();
+      pose[29] = project({ x, y: 0, z: 3 }); pose[31] = project({ x: x + 0.2, y: 0, z: 3 });
+      pose[30] = project({ x: x - 0.05, y: 0, z: 3.1 }); pose[32] = project({ x: x + 0.15, y: 0, z: 3.1 });
+      last = tracker.update([pose], camera, navigation, 1000 + i * 333);
+    }
+    expect(last).toHaveLength(1);
+    // Last feet at x 2.3..2.5 (mean 2.4), z 3.05; the old smoothing trailed by a third of a metre.
+    expect(Math.abs(last[0].position.x - 2.38)).toBeLessThan(0.15);
+    expect(Math.abs(last[0].position.z - 3.05)).toBeLessThan(0.1);
+  });
+});
+
+describe("review cases (2026-11-20)", () => {
+  const feetAt = (x: number, z: number, visibility = 0.95) => {
+    const pose = hidden();
+    for (const [i, dx, dz] of [[29, 0, 0], [31, 0.2, 0], [30, -0.05, 0.1], [32, 0.15, 0.1]] as const) pose[i] = { ...project({ x: x + dx, y: 0, z: z + dz }), visibility, presence: visibility };
+    return pose;
+  };
+  it("drops a one-frame stray skeleton next to a person but keeps two people standing close apart", () => {
+    const tracker = new PersonTracker();
+    let people = tracker.update([feetAt(0.5, 3)], camera, navigation, 1000);
+    people = tracker.update([feetAt(0.5, 3)], camera, navigation, 1333);
+    const id = people[0].id;
+    tracker.update([feetAt(0.5, 3), feetAt(1.15, 3)], camera, navigation, 1666);
+    for (let t = 2000; t <= 3000; t += 333) people = tracker.update([feetAt(0.5, 3)], camera, navigation, t);
+    expect(people.map(person => person.id)).toEqual([id]);
+
+    const pair = new PersonTracker();
+    for (let t = 1000; t <= 2000; t += 333) pair.update([feetAt(0.5, 3), feetAt(1.1, 3)], camera, navigation, t);
+    // The first person is hidden every other frame (someone walks past): still two people with their own ids.
+    let ids = new Set<string>();
+    for (let k = 0, t = 2333; k < 6; k++, t += 333) ids = new Set(pair.update(k % 2 ? [feetAt(0.5, 3), feetAt(1.1, 3)] : [feetAt(1.1, 3)], camera, navigation, t).map(person => person.id));
+    expect(ids.size).toBe(2);
+  });
+  it("does not fall back to feet that an impossible torso contradicted", () => {
+    // Shoulder drawn below the hip: no upright body can stand there, so its doubtful feet are not trusted either.
+    const pose = feetAt(0.5, 3, 0.7);
+    pose[11] = project({ x: 0.5, y: 0.7, z: 3 }); pose[23] = project({ x: 0.5, y: 1.2, z: 3 });
+    expect(locatePerson(pose, camera, navigation).detection).toBeUndefined();
+  });
+  it("moves a seated person from the feet to the hips, but not a standing one", () => {
+    // MediaPipe's 3D body: hip-centred, camera axes. camera = Rᵀ·room.
+    const toCamera = (v: [number, number, number]) => [0, 1, 2].map(i => worldFromCamera[i] * v[0] + worldFromCamera[3 + i] * v[1] + worldFromCamera[6 + i] * v[2]);
+    const body = (feet: [number, number, number]) => {
+      const world = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 0.9 }));
+      const [x, y, z] = toCamera(feet);
+      for (const i of [29, 30, 31, 32]) world[i] = { x, y, z, visibility: 0.9 };
+      return world;
+    };
+    expect(feetToHips(body([0, -0.92, 0.05]), camera)).toBeUndefined();
+    const seated = feetToHips(body([0, -0.48, -0.45]), camera)!;
+    expect(seated.x).toBeCloseTo(0, 5); expect(seated.z).toBeCloseTo(0.45, 5);
   });
 });

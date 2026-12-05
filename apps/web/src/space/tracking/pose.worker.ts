@@ -1,15 +1,16 @@
 import { FilesetResolver, ObjectDetector, PoseLandmarker } from "@mediapipe/tasks-vision";
 import type { DetectorInput, DetectorOutput, ImageDetection, PoseLandmark } from "./types";
+import { BoxPose } from "./boxPose";
 
 const scope = self as unknown as { onmessage: ((event: MessageEvent<DetectorInput>) => void) | null; postMessage: (message: DetectorOutput) => void; close: () => void };
-let pose: PoseLandmarker | undefined, persons: ObjectDetector | undefined, closeUp: ObjectDetector | undefined, input: OffscreenCanvas | undefined, context: OffscreenCanvasRenderingContext2D | null = null, disposed = false, initializing = false;
-let crop: OffscreenCanvas | undefined, cropContext: OffscreenCanvasRenderingContext2D | null = null, scan = 0, idle = 0;
+let pose: PoseLandmarker | undefined, boxedPose: BoxPose | undefined, persons: ObjectDetector | undefined, closeUp: ObjectDetector | undefined, input: OffscreenCanvas | undefined, context: OffscreenCanvasRenderingContext2D | null = null, disposed = false, initializing = false;
+let crop: OffscreenCanvas | undefined, cropContext: OffscreenCanvasRenderingContext2D | null = null, scan = 0, idle = 0, turn = 0;
 /** Where people were found lately (normalised image boxes): looked at again, enlarged, whenever the whole-frame pass misses them. */
 let attention: (ImageDetection & { seen: number; misses?: number })[] = [];
 const error = (reason: unknown) => scope.postMessage({ type: "error", message: reason instanceof Error ? reason.message : "Person detection could not process this camera." });
 const release = () => {
-  for (const model of [pose, persons, closeUp]) { try { model?.close(); } catch { /* Worker termination also releases a failed runtime. */ } }
-  pose = undefined; persons = undefined; closeUp = undefined; input = undefined; context = null; crop = undefined; cropContext = null; attention = [];
+  for (const model of [pose, boxedPose, persons, closeUp]) { try { model?.close(); } catch { /* Worker termination also releases a failed runtime. */ } }
+  pose = undefined; boxedPose = undefined; persons = undefined; closeUp = undefined; input = undefined; context = null; crop = undefined; cropContext = null; attention = [];
 };
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 const centreInside = (a: ImageDetection, b: ImageDetection) => { const x = a.x + a.width / 2, y = a.y + a.height / 2; return x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height; };
@@ -35,6 +36,20 @@ const lookCloser = (bitmap: ImageBitmap, left: number, top: number, side: number
 };
 // This is only an image overlay. Floor/estimated room positions still require
 // independently validated landmarks and the saved camera geometry downstream.
+/**
+ * Feet are the lowest part of a standing or seated person. When the person's box goes on well below the feet a pose
+ * model drew (the body runs on, or the image edge cut it off), those feet are invented: both models squeeze a cut-off
+ * body into the picture and placed the person a metre or more away (bench, 2026-11-20). Such feet become invisible.
+ */
+const FEET = [27, 28, 29, 30, 31, 32];
+const dropInventedFeet = (landmarks: PoseLandmark[], boxes: ImageDetection[]) => {
+  const feet = FEET.map(i => landmarks[i]).filter(p => p && (p.visibility ?? 0) >= 0.3);
+  if (!feet.length) return;
+  const extent = poseBox(landmarks), box = extent && boxes.filter(box => samePerson(box, extent)).sort((a, b) => b.confidence - a.confidence)[0];
+  const lowest = Math.max(...feet.map(p => p.y)), bottom = box ? box.y + box.height : undefined;
+  if (bottom !== undefined && bottom - lowest > 0.12 * box!.height || bottom === undefined && lowest > 0.985)
+    for (const i of FEET) if (landmarks[i]) landmarks[i] = { ...landmarks[i], visibility: 0, presence: 0 };
+};
 const poseBox = (landmarks: PoseLandmark[]): ImageDetection | undefined => {
   const reliable = (index: number) => {
     const p = landmarks[index];
@@ -87,13 +102,18 @@ scope.onmessage = async event => {
       // still share the resolver's self-hosted WASM binary and asset paths.
       const poseLoader = new URL(String(files.wasmLoaderPath)); poseLoader.searchParams.set("task", "pose");
       const loaded = await PoseLandmarker.createFromOptions({ ...files, wasmLoaderPath: poseLoader.href }, {
-        baseOptions: { modelAssetPath: message.modelPath, delegate: "CPU" }, canvas: new OffscreenCanvas(1, 1), runningMode: "VIDEO",
+        baseOptions: { modelAssetPath: message.modelPath, delegate: "CPU" }, canvas: new OffscreenCanvas(1, 1), runningMode: "IMAGE",
         numPoses: 5, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5, outputSegmentationMasks: false,
       });
       if (disposed) { loaded.close(); return; }
       pose = loaded; input = new OffscreenCanvas(1, 1); context = input.getContext("2d", { alpha: false });
       if (!context) throw Error("This browser cannot create the camera-processing canvas.");
       scope.postMessage({ type: "ready" });
+      // The whole-frame pose model finds people by their face first: someone turned away or sideways is boxed by the
+      // object detector but gets no pose, so no feet and no floor position. A top-down model reads each such box alone.
+      // It is an addition: tracking starts without it, and a slow or failed download only leaves it out.
+      if (message.boxPoseModelPath) void BoxPose.create(message.boxPoseModelPath)
+        .then(model => { if (disposed) model.close(); else boxedPose = model; }).catch(() => { /* Optional; the whole-frame model still works. */ });
     } catch (reason) { release(); if (!disposed) error(reason); }
     return;
   }
@@ -116,7 +136,7 @@ scope.onmessage = async event => {
     // Boxes remain useful for cropped upper bodies. Feet come only from reliable
     // pose landmarks; a box bottom never becomes a fabricated floor contact.
     // Pose inference must not depend on EfficientDet recognizing the person.
-    const result = pose.detectForVideo(input, message.inferenceTimestamp);
+    const result = pose.detect(input);
     try {
       landmarks = result.landmarks.map(person => person.map(landmark => ({ x: landmark.x, y: landmark.y, z: landmark.z, visibility: landmark.visibility, presence: (landmark as PoseLandmark).presence })));
       // Metric 3D body points (hip-centred, camera-aligned axes) for mirroring the person's pose on an avatar.
@@ -166,6 +186,18 @@ scope.onmessage = async event => {
       }
       else if (attention.length < 5) attention.push({ ...box, seen: message.timestamp });
     }
+    const boxed = new Set<PoseLandmark[]>();
+    // Boxes the whole-frame pose pass found nobody in: read the body from one of them alone, taking turns between frames
+    // (each read costs about as much as the whole-frame pass, and a slow frame is thrown away as stale).
+    const unposed = detections.filter(box => box.confidence >= 0.4 && !landmarks.some(person => { const extent = poseBox(person); return extent && samePerson(box, extent); }));
+    if (boxedPose && unposed.length) for (const box of [unposed[turn++ % unposed.length]]) {
+      const model = boxedPose, person = await model.estimate(bitmap, box), extent = poseBox(person);
+      if (disposed) return;
+      // The box's own person, not a neighbour reaching into it.
+      if (!extent || !samePerson(box, extent)) continue;
+      landmarks.push(person); world.push([]); boxed.add(person);
+    }
+    for (const person of landmarks) dropInventedFeet(person, detections);
     // A head above furniture scores lower than a whole person, so weaker boxes are kept for positioning.
     if (!detections.some(box => box.confidence >= 0.5)) {
       // Suppress weak/degenerate pose-only observations rather than counting them
@@ -182,7 +214,7 @@ scope.onmessage = async event => {
       const unposed = detections.filter(box => !posed.some(other => inside(box, other) || inside(other, box)));
       detections.splice(0, detections.length, ...posed, ...unposed);
     }
-    scope.postMessage({ type: "result", id: message.id, timestamp: message.timestamp, landmarks, worldLandmarks: world, detections: detections.slice(0, 5), inferenceMs: Math.max(0, performance.now() - started) });
+    scope.postMessage({ type: "result", id: message.id, timestamp: message.timestamp, landmarks, worldLandmarks: world, detections: detections.slice(0, 5), inferenceMs: Math.max(0, performance.now() - started), sources: landmarks.map(person => boxed.has(person) ? "box" : "frame") });
   } catch (reason) { error(reason); }
   finally { bitmap.close(); }
 };

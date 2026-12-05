@@ -490,7 +490,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
           if (video.current.videoWidth && video.current.videoHeight) setSize({ width: video.current.videoWidth, height: video.current.videoHeight });
           stopTracking(); setError("Video frame size changed. Match the camera to the room again before displaying positions."); return;
         }
-        const positions = identify(tracker.current.update(landmarks, camera, navigation, timestamp, detections), landmarks, timestamp);
+        const positions = identify(tracker.current.update(landmarks, camera, navigation, timestamp, detections, worldLandmarks), landmarks, timestamp);
         setPeople(positions);
         const diagnostics = [...new Set(tracker.current.diagnostics)];
         setPositionMessage(diagnostics.length ? diagnostics.join(" ") : positions.length ? positions.some(person => person.positionMethod === "estimated") ? "Estimated positions use body and head size, and the height measured while a person's feet were visible. Visible feet provide a floor-based position instead." : "Visible feet are positioned on the calibrated room floor."
@@ -501,7 +501,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
           return body && { ...body, hipHeight: measureHipHeight(landmarks[person.poseIndex!], camera, { x: person.position.x, z: person.position.z }, navigation.floorY) };
         };
         // Every camera in this browser reports here; the room view shows them combined into one marker per person.
-        pool.report(source, { cameraId: camera.id, name: camera.name, people: positions.map(person => ({ ...person, body: bodyOf(person) })), expiresAt: timestamp + 3000, center: camera.geometry ? { x: camera.geometry.center.x, z: camera.geometry.center.z } : undefined, height: camera.geometry ? camera.geometry.center.y - navigation.floorY : undefined });
+        pool.report(source, { cameraId: camera.id, name: camera.name, people: positions.map(person => ({ ...person, body: bodyOf(person) })), expiresAt: timestamp + 3000, capturedAt: timestamp, center: camera.geometry ? { x: camera.geometry.center.x, z: camera.geometry.center.z } : undefined, height: camera.geometry ? camera.geometry.center.y - navigation.floorY : undefined });
         if (timestamp - session.lastQueuedAt >= 200) { session.lastQueuedAt = timestamp; session.pending = { people: positions, capturedAt: timestamp }; void publishLatest(session); }
       }, fail, health => {
         if (!active() || calibrationMode.current) return;

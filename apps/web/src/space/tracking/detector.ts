@@ -81,7 +81,8 @@ export class CameraDetector {
         }
         schedule(Math.max(0, 125 - inferenceMs));
       };
-      const init: DetectorInput = { type: "init", wasmRoot: new URL("/tracking/wasm", location.origin).href, modelPath: new URL("/tracking/pose_landmarker_full.task", location.origin).href, personModelPath: new URL("/tracking/efficientdet_lite0.tflite", location.origin).href };
+      const init: DetectorInput = { type: "init", wasmRoot: new URL("/tracking/wasm", location.origin).href, modelPath: new URL("/tracking/pose_landmarker_full.task", location.origin).href, personModelPath: new URL("/tracking/efficientdet_lite0.tflite", location.origin).href,
+      boxPoseModelPath: new URL("/tracking/rtmpose-s-halpe26.onnx", location.origin).href };
       worker.postMessage(init);
     });
   }

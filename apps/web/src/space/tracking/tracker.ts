@@ -1,24 +1,21 @@
 import type { Navigation } from "../types";
 import { insideBoundary } from "./geometry";
-import { crownSlope, locateBox, locatePerson, measureEyeHeight, type PositionDetection } from "./positioning";
+import { crownSlope, feetToHips, locateBox, locatePerson, measureEyeHeight, withinBoundary, type PositionDetection } from "./positioning";
 import type { CameraCalibration, ImageDetection, PoseLandmark, TrackedPerson, WorldFloorPoint } from "./types";
+import { Motion } from "./motion";
 
-type Detection = PositionDetection & { poseIndex?: number; box?: ImageDetection };
-/** One Euro filter: strong smoothing while standing still, little lag while walking. */
-class OneEuro {
-  private value: number | undefined;
-  private derivative = 0;
-  constructor(private minCutoff: number, private beta: number) {}
-  filter(value: number, dt: number): number {
-    if (this.value === undefined) return this.value = value;
-    const smoothing = (cutoff: number) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
-    this.derivative += smoothing(1) * ((value - this.value) / dt - this.derivative);
-    this.value += smoothing(this.minCutoff + this.beta * Math.abs(this.derivative)) * (value - this.value);
-    return this.value;
-  }
-  reset(value: number) { this.value = value; this.derivative = 0; }
-}
-type Track = Detection & { id: string; seen: number; vx: number; vz: number; hits: number; fx: OneEuro; fz: OneEuro;
+type Detection = PositionDetection & { poseIndex?: number; box?: ImageDetection;
+  /** Moved from the feet to the hips (seated): eye height cannot be measured from this point. */
+  hips?: boolean };
+type Track = Detection & { id: string; seen: number; hits: number; motion: Motion;
+  /** Last frame whose measurement was taken into the position (stray frames only advance `seen`). */
+  measured: number;
+  /** Other tracks measured in the same frame as this one, and how often: two people, not one followed twice. */
+  together?: Map<string, number>;
+  /** Other tracks measured in turn with this one (one of the two in a frame), and how often: one person followed twice. */
+  apart?: Map<string, number>;
+  /** Where the feet last put this person: the position counts as measured on the floor while it stays near there. */
+  floorAt?: WorldFloorPoint;
   /** Started from a weak box only: followed, but not shown until it has been seen three times. */
   tentative?: boolean;
   /** How well the position is known, metres: about 0.1 right after feet were seen on the floor, the estimate's own error otherwise. */
@@ -34,7 +31,6 @@ const dist = (a: WorldFloorPoint, b: WorldFloorPoint) => Math.hypot(a.x - b.x, a
  * showed people blinking with a new id every few seconds (ids 1 to 39 within half a minute, 2026-11-15).
  */
 export const HOLD_MS = 2500;
-const filters = (estimated: boolean) => estimated ? [new OneEuro(0.4, 0.4), new OneEuro(0.4, 0.4)] : [new OneEuro(0.8, 0.7), new OneEuro(0.8, 0.7)];
 export class PersonTracker {
   diagnostics: string[] = [];
   private tracks: Track[] = [];
@@ -43,7 +39,8 @@ export class PersonTracker {
   private nextId = 0;
   reset(): void { this.tracks = []; this.context = ""; this.lastTimestamp = -Infinity; this.nextId = 0; this.diagnostics = []; }
   /** `boxes` are the object detector's person boxes; one without a usable pose is located from its head. */
-  update(landmarks: PoseLandmark[][], camera: CameraCalibration, navigation: Navigation, timestamp: number, boxes: ImageDetection[] = []): TrackedPerson[] {
+  /** `world`: the pose model's metric 3D bodies, by pose (empty for poses read from a box). */
+  update(landmarks: PoseLandmark[][], camera: CameraCalibration, navigation: Navigation, timestamp: number, boxes: ImageDetection[] = [], world: PoseLandmark[][] = []): TrackedPerson[] {
     this.diagnostics = [];
     if (!Number.isFinite(timestamp) || !Number.isFinite(navigation.floorY)) return [];
     const context = `${camera.id}:${camera.revision}:${camera.sceneVersion}:${navigation.floorY}`;
@@ -63,7 +60,14 @@ export class PersonTracker {
     };
     const guess = (detection: Detection) => detection.positionMethod === "estimated";
     for (const [poseIndex, pose] of landmarks.slice(0, 5).entries()) {
-      const result = locatePerson(pose, camera, navigation), found: Detection | undefined = result.detection && { ...result.detection, poseIndex };
+      const result = locatePerson(pose, camera, navigation);
+      let found: Detection | undefined = result.detection && { ...result.detection, poseIndex };
+      // Feet on the floor, but the person is placed by the hips (where the avatar is drawn): seated, they differ by half a metre.
+      const hips = found?.positionMethod === "floor" ? feetToHips(world[poseIndex], camera) : undefined;
+      if (found && hips && Math.hypot(hips.x, hips.z) > 0.2 && Math.hypot(hips.x, hips.z) < 0.8) {
+        const moved = withinBoundary({ x: found.x + hips.x, z: found.z + hips.z }, navigation.boundary, 0.25);
+        if (moved) found = { ...found, ...moved, hips: true };
+      }
       if (!found) { if (result.reason) this.diagnostics.push(result.reason); continue; }
       const same = detections.findIndex(other => dist(other, found) < 0.18 || (guess(other) || guess(found)) && inLine(other, found));
       if (same < 0) detections.push(found);
@@ -89,8 +93,7 @@ export class PersonTracker {
       if (!detections.some(other => dist(other, found) < Math.max(0.5, found.uncertaintyMeters ?? 0) || inLine(other, found))) detections.push(found);
     }
     const predictions = this.tracks.map(track => {
-      const dt = Math.min(0.4, Math.max(0, (timestamp - track.seen) / 1000));
-      return { x: track.x + track.vx * dt, z: track.z + track.vz * dt };
+      return track.motion.at((timestamp - track.seen) / 1000);
     });
     const gates = this.tracks.map(track => Math.min(1.5, Math.max(0.45, (timestamp - track.seen) / 1000 * 3 + 0.15)));
     // A guess in line with a track is matched by how far it passes from that track, not by where along the line it fell.
@@ -100,10 +103,14 @@ export class PersonTracker {
     };
     // The same holds the other way round: feet seen in line with a track that has only ever been a guess are that person,
     // found properly at last. A seated person first appeared a metre short as a guess, then again at the desk by their feet.
-    const distances = detections.map(detection => predictions.map((prediction, j) => (guess(detection) || this.tracks[j].lastFloor === undefined) && inLine(detection, prediction) ? aside(detection, prediction) : dist(detection, prediction)));
+    // From the prediction or from the last measured spot, whichever is nearer: a person who turned a corner between two
+    // frames is far from where they were heading but still within a walk of where they were.
+    const distances = detections.map(detection => predictions.map((prediction, j) => (guess(detection) || this.tracks[j].lastFloor === undefined) && inLine(detection, prediction) ? aside(detection, prediction) : Math.min(dist(detection, prediction), dist(detection, this.tracks[j]))));
     // A body-size estimate is uncertain by half a metre or more, mostly along the camera ray, and two estimates of one person
     // differ by that much; with the 0.45 m gate alone they started a new track each time.
-    const reach = (i: number, j: number) => Math.max(gates[j], Math.min(1.5, 1.5 * Math.max(detections[i].uncertaintyMeters ?? 0, this.tracks[j].uncertaintyMeters ?? 0)));
+    // Nobody walks faster than 2 m/s; add what the measurement and the track may each be off by. A narrower gate split one
+    // walker into a new track whenever a body-size estimate had pulled the old one aside, and left the old one as a ghost.
+    const reach = (i: number, j: number) => Math.max(gates[j], Math.min(2.5, 0.3 + 2 * (timestamp - this.tracks[j].seen) / 1000 + (detections[i].uncertaintyMeters ?? 0.15) + (this.tracks[j].uncertaintyMeters ?? 0.1)));
     let bestCost = Infinity, best: number[] = [];
     const assign = (index: number, used: Set<number>, assignment: number[], cost: number) => {
       if (cost >= bestCost) return;
@@ -127,10 +134,10 @@ export class PersonTracker {
           this.diagnostics.push("People overlap or cross in the camera view. Waiting for an unambiguous track."); return;
         }
         const track = this.tracks[chosen], dt = Math.max(0.01, (timestamp - track.seen) / 1000);
-        if (detection.positionMethod === "floor" && pose) {
+        if (detection.positionMethod === "floor" && pose && !detection.hips) {
           const eyeHeight = measureEyeHeight(pose, camera, detection, navigation.floorY);
           if (eyeHeight) track.eyeHeight = track.eyeHeight === undefined ? eyeHeight : track.eyeHeight + 0.2 * (eyeHeight - track.eyeHeight);
-        } else if (track.eyeHeight !== undefined) {
+        } else if (track.eyeHeight !== undefined && !detection.hips) {
           // Feet are hidden now, but this person's height is known: measure again with it instead of the adult average.
           const profile = { eyeHeight: track.eyeHeight }, refined = (pose ? locatePerson(pose, camera, navigation, profile) : detection.box ? locateBox(detection.box, camera, navigation, profile) : undefined)?.detection;
           if (refined?.positionMethod === "estimated" && dist(refined, predictions[chosen]) <= Math.max(gates[chosen], 1)) detection = { ...detection, ...refined };
@@ -156,50 +163,97 @@ export class PersonTracker {
           }
         }
         const measured = floor ? footing : feet ? Math.max(0.5, footing) : Math.max(0.25, detection.uncertaintyMeters ?? 0.5);
-        const known = Math.min(1.5, track.sigma + (Math.hypot(track.vx, track.vz) < 0.25 ? 0.15 : 0.5) * dt);
+        const motion = track.motion; motion.predict(dt);
+        const known = Math.min(1.5, motion.sigma);
         // Far outside what both errors allow, three frames running: the person really is somewhere else.
-        track.strays = dist(detection, track) > 2.5 * Math.hypot(known, measured) ? (track.strays ?? 0) + 1 : 0;
-        const moved = track.strays >= 3, gain = moved ? 1 : known ** 2 / (known ** 2 + measured ** 2);
-        // Estimates share their errors from frame to frame, so repeating them never makes the position better than one of them.
-        track.sigma = moved ? measured : Math.min(known, Math.max(Math.sqrt(1 / (1 / known ** 2 + 1 / measured ** 2)), floor ? 0 : 0.7 * measured));
-        if (moved) { track.strays = 0; track.fx.reset(detection.x); track.fz.reset(detection.z); }
-        if (floor) track.lastFloor = timestamp;
-        const targetX = track.x + gain * (detection.x - track.x), targetZ = track.z + gain * (detection.z - track.z);
-        let nextX = moved ? targetX : track.fx.filter(targetX, dt), nextZ = moved ? targetZ : track.fz.filter(targetZ, dt);
-        // A blend between valid positions can cross the cutout of a concave room.
-        if (!insideBoundary({ x: nextX, z: nextZ }, navigation.boundary)) { nextX = detection.x; nextZ = detection.z; track.fx.reset(nextX); track.fz.reset(nextZ); }
-        let vx = (nextX - track.x) / dt, vz = (nextZ - track.z) / dt;
-        const speed = Math.hypot(vx, vz);
-        if (speed > 3) { vx *= 3 / speed; vz *= 3 / speed; }
-        track.vx = track.vx * 0.5 + vx * 0.5; track.vz = track.vz * 0.5 + vz * 0.5;
+        track.strays = dist(detection, motion) > 2.5 * Math.hypot(known, measured) ? (track.strays ?? 0) + 1 : 0;
+        // Feet seen on the floor are worth more than a track that has been running on estimates: they win at once.
+        const moved = track.strays >= 3 || track.strays > 0 && floor && (track.lastFloor === undefined || timestamp - track.lastFloor > 1000);
+        if (moved) { track.strays = 0; track.measured = timestamp; motion.reset(detection.x, detection.z, measured); }
+        else if (!track.strays) {
+          track.measured = timestamp;
+          motion.update(detection.x, detection.z, measured);
+          // Estimates share their errors from frame to frame, so repeating them never makes the position better than one of them.
+          if (!floor) motion.floor(Math.min(known, 0.7 * measured));
+        }
+        track.sigma = motion.sigma;
+        if (floor) { track.lastFloor = timestamp; track.floorAt = { x: motion.x, z: motion.z }; }
+        // A step between valid positions can cross the cutout of a concave room.
+        if (!insideBoundary(motion, navigation.boundary)) motion.reset(detection.x, detection.z, measured);
+        const nextX = motion.x, nextZ = motion.z;
         track.x = nextX; track.z = nextZ; track.seen = timestamp; track.confidence = detection.confidence; track.hits++;
         // Green means the position still rests on feet seen a moment ago, not that this very frame showed them.
-        const anchored = track.lastFloor !== undefined && timestamp - track.lastFloor <= 4000 && track.sigma <= 0.33;
+        const anchored = track.lastFloor !== undefined && timestamp - track.lastFloor <= 4000 && !!track.floorAt && dist(track.floorAt, motion) <= 0.4;
         track.positionMethod = anchored ? "floor" : "estimated"; track.uncertaintyMeters = anchored ? undefined : Math.max(0.25, track.sigma);
-        if (track.tentative && track.hits < 3 && !(detection.box && detection.box.confidence < 0.55)) track.tentative = false;
+        if (track.tentative && track.hits < 3 && detection.positionMethod === "floor" && !(detection.box && detection.box.confidence < 0.55)) track.tentative = false;
         if (track.tentative && track.hits >= 3) track.tentative = false;
         // Farther away than a standing person would be on that line of sight means lower down: seated, or lying.
         const top = camera.geometry ? camera.geometry.center.y - navigation.floorY : undefined;
         track.crownSlope = detection.box ? crownSlope(detection.box, camera) : undefined;
         track.crownHeight = track.crownSlope !== undefined && track.depthRatio !== undefined && top !== undefined && centre ? top - Math.hypot(track.x - centre.x, track.z - centre.z) * track.crownSlope : undefined;
-        if (!track.tentative) visible.push({ id: track.id, position: { x: track.x, y: navigation.floorY, z: track.z }, confidence: track.confidence, positionMethod: track.positionMethod, uncertaintyMeters: track.uncertaintyMeters, poseIndex: detection.poseIndex, imageBox: detection.box, crownHeight: track.crownHeight, crownSlope: track.crownSlope });
+        if (!track.tentative) visible.push({ id: track.id, position: { x: track.x, y: navigation.floorY, z: track.z }, confidence: track.confidence, positionMethod: track.positionMethod, uncertaintyMeters: track.uncertaintyMeters, poseIndex: detection.poseIndex, imageBox: detection.box, crownHeight: track.crownHeight, crownSlope: track.crownSlope, measuredAt: track.measured });
       } else {
         // Unmatched observations near an existing track may be a split/occlusion.
         if (predictions.some(prediction => dist(prediction, detection) < 0.3 || guess(detection) && inLine(detection, prediction))) { this.diagnostics.push("A nearby observation may be the same person. Waiting for a distinct track."); return; }
         // One weak box must not invent a person, but someone seated or showing only a head is never more than a weak box:
         // follow it unseen and show it once it has come back twice.
-        const tentative = !!detection.box && detection.box.confidence < 0.55;
-        const [fx, fz] = filters(detection.positionMethod === "estimated");
-        fx.reset(detection.x); fz.reset(detection.z);
-        const track: Track = { ...detection, id: String(++this.nextId), seen: timestamp, vx: 0, vz: 0, hits: 1, fx, fz, tentative,
-          sigma: detection.positionMethod === "floor" && detection.confidence >= 0.5 ? 0.12 : Math.max(0.25, detection.uncertaintyMeters ?? 0.5), lastFloor: detection.positionMethod === "floor" && detection.confidence >= 0.5 ? timestamp : undefined };
+        // Nor must one stray skeleton without feet next to someone already followed: a second, false pose 1.4 m off for one
+        // frame started a second track that then took turns with the real one at every measurement (bench, 2026-11-20).
+        // Shown once seen three times; far from everyone it is simply a new person.
+        const tentative = !!detection.box && detection.box.confidence < 0.55 || detection.positionMethod === "estimated" && this.tracks.some(other => dist(other, detection) < 1.5);
+        const sigma = detection.positionMethod === "floor" && detection.confidence >= 0.5 ? 0.12 : Math.max(0.25, detection.uncertaintyMeters ?? 0.5);
+        const track: Track = { ...detection, id: String(++this.nextId), seen: timestamp, measured: timestamp, hits: 1, motion: new Motion(detection.x, detection.z, sigma), tentative,
+          sigma, lastFloor: detection.positionMethod === "floor" && detection.confidence >= 0.5 ? timestamp : undefined, floorAt: detection.positionMethod === "floor" ? { x: detection.x, z: detection.z } : undefined };
         this.tracks.push(track);
-        if (!tentative) visible.push({ id: track.id, position: { x: track.x, y: navigation.floorY, z: track.z }, confidence: track.confidence, positionMethod: track.positionMethod, uncertaintyMeters: track.uncertaintyMeters, poseIndex: detection.poseIndex, imageBox: detection.box });
+        if (!tentative) visible.push({ id: track.id, position: { x: track.x, y: navigation.floorY, z: track.z }, confidence: track.confidence, positionMethod: track.positionMethod, uncertaintyMeters: track.uncertaintyMeters, poseIndex: detection.poseIndex, imageBox: detection.box, measuredAt: timestamp });
       }
     });
-    // Held tracks keep their last smoothed position (no extrapolation) with reduced confidence.
-    for (const track of this.tracks) if (track.seen < timestamp && track.hits >= 2 && !track.tentative && !visible.some(person => person.id === track.id))
-      visible.push({ id: track.id, position: { x: track.x, y: navigation.floorY, z: track.z }, confidence: track.confidence * 0.6, positionMethod: track.positionMethod, uncertaintyMeters: track.uncertaintyMeters, crownHeight: track.crownHeight, crownSlope: track.crownSlope });
+    // One person followed twice (a stray skeleton, a split after an occlusion): the tracks take turns at the measurements
+    // and both live on. Merge them: the older id stays, with the freshest position. Tracks measured in the same frame more
+    // than once are two people, however close (merging a person hidden for a frame by someone walking past lost them at
+    // every crossing); without turns taken there is no sign of one person either, unless one track is a single sighting.
+    const fresh = (t: Track) => t.seen === timestamp && t.measured === timestamp, alive = new Set(this.tracks.map(t => t.id));
+    const count = (map: Map<string, number> | undefined, id: string) => map?.get(id) ?? 0;
+    const bump = (t: Track, key: "together" | "apart", id: string) => (t[key] ??= new Map()).set(id, count(t[key], id) + 1);
+    for (const a of this.tracks) {
+      for (const map of [a.together, a.apart]) if (map) for (const id of [...map.keys()]) if (!alive.has(id)) map.delete(id);
+      for (const b of this.tracks) if (a !== b) { if (fresh(a) && fresh(b)) bump(a, "together", b.id); else if (fresh(a) !== fresh(b)) bump(a, "apart", b.id); }
+    }
+    const renamed = new Map<string, Track>();
+    for (let i = 0; i < this.tracks.length; i++) for (let j = this.tracks.length - 1; j > i; j--) {
+      const a = this.tracks[i], b = this.tracks[j], close = dist(a, b), both = fresh(a) && fresh(b);
+      if (count(a.together, b.id) > 1 || count(a.apart, b.id) < 2 && Math.min(a.hits, b.hits) > 1 || close > (both ? 0.5 : 0.8)) continue;
+      const [keep, drop] = a.hits >= b.hits ? [a, b] : [b, a];
+      if (fresh(drop) && !fresh(keep)) Object.assign(keep, { x: drop.x, z: drop.z, motion: drop.motion, seen: drop.seen, measured: drop.measured, sigma: drop.sigma, positionMethod: drop.positionMethod, uncertaintyMeters: drop.uncertaintyMeters, confidence: drop.confidence });
+      keep.hits += drop.hits; keep.tentative = keep.tentative && drop.tentative;
+      if (drop.lastFloor !== undefined && drop.lastFloor > (keep.lastFloor ?? 0)) { keep.lastFloor = drop.lastFloor; keep.floorAt = drop.floorAt; }
+      // The merged track keeps both histories, and everyone else's history with the dropped id now belongs to it.
+      for (const key of ["together", "apart"] as const) {
+        for (const [id, n] of drop[key] ?? []) if (id !== keep.id) (keep[key] ??= new Map()).set(id, count(keep[key], id) + n);
+        for (const other of this.tracks) {
+          const map = other[key]; if (!map?.has(drop.id)) continue;
+          if (other !== keep) map.set(keep.id, count(map, keep.id) + count(map, drop.id));
+          map.delete(drop.id);
+        }
+      }
+      for (const [id, target] of renamed) if (target === drop) renamed.set(id, keep);
+      renamed.set(drop.id, keep); this.tracks.splice(this.tracks.indexOf(drop), 1);
+      if (drop === a) { i--; break; }
+    }
+    for (let k = visible.length - 1; k >= 0; k--) {
+      const keep = renamed.get(visible[k].id);
+      if (!keep) continue;
+      const own = visible.findIndex(person => person.id === keep.id), position = { x: keep.x, y: navigation.floorY, z: keep.z };
+      // The kept track's entry (if any) takes the merged, freshest position; the dropped entry goes.
+      if (own >= 0) { visible[own] = { ...visible[own], position }; visible.splice(k, 1); }
+      else visible[k] = { ...visible[k], id: keep.id, position };
+    }
+    // A track missed in this frame (turning, brief occlusion, out of the picture) keeps going the way it went for a moment,
+    // with reduced confidence; it used to stand still for the whole hold while the person walked on, 1-3 m away.
+    for (const track of this.tracks) if (track.seen < timestamp && track.hits >= 2 && !track.tentative && !visible.some(person => person.id === track.id)) {
+      const age = (timestamp - track.seen) / 1000, ahead = track.motion.at(age), at = insideBoundary(ahead, navigation.boundary) ? ahead : track, sigma = Math.min(1.5, track.motion.sigmaAfter(age));
+      visible.push({ id: track.id, position: { x: at.x, y: navigation.floorY, z: at.z }, confidence: track.confidence * 0.6, positionMethod: track.positionMethod, uncertaintyMeters: track.positionMethod === "estimated" ? Math.max(track.uncertaintyMeters ?? 0.25, sigma) : track.uncertaintyMeters, crownHeight: track.crownHeight, crownSlope: track.crownSlope, measuredAt: track.measured });
+    }
     return visible;
   }
 }

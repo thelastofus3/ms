@@ -40,7 +40,9 @@ export type TrackedPerson = PositionQuality & { id: string; position: Point; con
   /** Top of the head above the floor, when the true distance is known for a person seen only as a box: below about 1.4 m they are not standing. */
   crownHeight?: number;
   /** For a boxed person: how far the line of sight to the top of their head drops per metre of floor distance. */
-  crownSlope?: number };
+  crownSlope?: number;
+  /** When this track was last measured (ms, same clock as the frame); older than the frame for a held track. */
+  measuredAt?: number };
 export type TrackingSnapshot = {
   sceneVersion: number; serverTime: number;
   cameras: { cameraId: string; name: string; calibrationRevision: string; streamId: string; ageMs: number; people: TrackedPerson[] }[];
@@ -67,11 +69,13 @@ export type LiveCameraState = {
 };
 export type CameraCaptureControl = { stopCamera: () => void };
 export type DetectorInput =
-  | { type: "init"; wasmRoot: string; modelPath: string; personModelPath: string }
+  | { type: "init"; wasmRoot: string; modelPath: string; personModelPath: string; boxPoseModelPath?: string }
   | { type: "frame"; id: number; bitmap: ImageBitmap; timestamp: number; inferenceTimestamp: number }
   | { type: "stop" };
 export type DetectorOutput =
   | { type: "ready" }
-  | { type: "result"; id: number; timestamp: number; landmarks: PoseLandmark[][]; worldLandmarks?: PoseLandmark[][]; detections: ImageDetection[]; inferenceMs?: number }
+  | { type: "result"; id: number; timestamp: number; landmarks: PoseLandmark[][]; worldLandmarks?: PoseLandmark[][]; detections: ImageDetection[]; inferenceMs?: number;
+      /** Per pose: from the whole-frame pose model or read from a person box. */
+      sources?: ("frame" | "box")[] }
   | { type: "error"; message: string }
   | { type: "closed" };

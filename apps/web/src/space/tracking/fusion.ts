@@ -3,7 +3,9 @@ import type { BodyPose, TrackedPerson, WorldFloorPoint, WorldPerson } from "./ty
 /** One camera's current people. `center` is the camera's floor-plan position when its geometry is known. */
 export type CameraObservation = { cameraId: string; name: string; people: (TrackedPerson & { body?: BodyPose })[]; expiresAt: number; center?: WorldFloorPoint;
   /** The camera's height above the floor, metres. */
-  height?: number };
+  height?: number;
+  /** When the frame these people were measured in was captured (ms, same clock as `now`). */
+  capturedAt?: number };
 type Matrix = [number, number, number]; // Symmetric 2×2 on the floor plan: xx, xz, zz.
 type Item = { key: string; camera: CameraObservation; person: CameraObservation["people"][number]; x: number; z: number; covariance: Matrix };
 const invert = ([a, b, c]: Matrix): Matrix | undefined => { const determinant = a * c - b * b; return determinant > 1e-12 ? [c / determinant, -b / determinant, a / determinant] : undefined; };
@@ -54,7 +56,14 @@ export class PeopleFusion {
       const rank = (person: TrackedPerson) => (person.positionMethod === "estimated" ? 0 : 10) + person.confidence, kept: CameraObservation["people"] = [];
       for (const person of camera.people.filter(person => [person.position.x, person.position.y, person.position.z].every(Number.isFinite)).sort((a, b) => rank(b) - rank(a)))
         if (!kept.some(other => Math.hypot(other.position.x - person.position.x, other.position.z - person.position.z) < 0.3)) kept.push(person);
-      return kept.map(person => ({ key: `${camera.cameraId}:${person.id}`, camera, person, x: person.position.x, z: person.position.z, covariance: covariance(person, camera.center) }));
+      return kept.map(person => {
+        // A position is trusted the less the longer it had been held before this frame: a held track is a guess where the person
+        // went, and gave the same weight as a fresh one it dragged the marker metres off (bench, 2026-11-20). Carrying
+        // positions forward by velocity was tried too and made things worse in a small room: people turn every metre or two.
+        const held = person.measuredAt !== undefined && camera.capturedAt !== undefined ? Math.max(0, (camera.capturedAt - person.measuredAt) / 1000) : 0;
+        const stale = (0.5 * held) ** 2, base = covariance(person, camera.center);
+        return { key: `${camera.cameraId}:${person.id}`, camera, person, x: person.position.x, z: person.position.z, covariance: [base[0] + stale, base[1], base[2] + stale] as Matrix };
+      });
     });
     // Where the rays of a group cross must be in front of every camera, and at a distance the estimate could really stand
     // for: between 0.4 and 3.5 times the assumed one. Otherwise two different people merely lie on crossing lines.
@@ -125,7 +134,9 @@ export class PeopleFusion {
       let fused = group.length > 1 ? combine(group) : { x: group[0].x, z: group[0].z, sigma: group[0].person.uncertaintyMeters ?? 0 };
       // The same camera tracks, or failing that the same spot, mean the same person as before.
       const free = this.identities.filter(identity => !taken.has(identity)), shared = (identity: Identity) => group.filter(item => identity.members.has(item.key)).length;
-      let identity = free.filter(candidate => shared(candidate) > 0).sort((a, b) => shared(b) - shared(a))[0]
+      // Equal shares (each camera kept one of two crossing people) are settled by distance, not by list order.
+      const away = (candidate: Identity) => Math.hypot(candidate.x - fused.x, candidate.z - fused.z);
+      let identity = free.filter(candidate => shared(candidate) > 0).sort((a, b) => shared(b) - shared(a) || away(a) - away(b))[0]
         ?? free.filter(candidate => Math.hypot(candidate.x - fused.x, candidate.z - fused.z) <= 0.7).sort((a, b) => Math.hypot(a.x - fused.x, a.z - fused.z) - Math.hypot(b.x - fused.x, b.z - fused.z))[0];
       const known = !!identity;
       if (!identity) { identity = { id: ++this.nextId, members: new Set(), x: fused.x, z: fused.z, seen: now }; this.identities.push(identity); }

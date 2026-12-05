@@ -19,5 +19,7 @@ export default defineConfig({
     "/v1/photo-captures": `http://127.0.0.1:${process.env.ROOM_PHOTO_TEST_PORT || "8002"}`,
     "/v1": "http://127.0.0.1:8001",
   } },
+  // The ONNX runtime finds its wasm binary next to its own module; pre-bundling would move the module away from it.
+  optimizeDeps: { exclude: ["onnxruntime-web"] },
   test: { include: ["src/**/*.test.ts"] },
 });

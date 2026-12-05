@@ -114,6 +114,50 @@ function floorDetection(pose: PoseLandmark[], camera: CameraCalibration, navigat
   return { detection: { ...result, confidence: Math.min(0.9, Math.min(...feet.map(foot => foot.confidence)) * (feet.length === 1 ? 0.9 : 1)), positionMethod: "floor" } };
 }
 
+/**
+ * Feet hidden behind a bed or a desk are still drawn by the pose model, at 0.5-0.7 visibility, wherever a body of that
+ * size would have them, and placed the person one or two metres too far (bench, 2026-11-20). The torso's distance does
+ * not depend on posture (shoulder to hip is upright when seated too), so feet that disagree with it by more than a third
+ * along the line of sight, without being clearly visible, are not trusted; nor are the feet of a skeleton whose torso
+ * cannot stand on this floor at all.
+ */
+/**
+ * From the feet to the middle of the hips, on the floor, by the pose model's metric 3D body (hip-centred, camera axes:
+ * x right, y down, z away). Standing it is a few centimetres; seated the feet are 0.4-0.5 m ahead of the hips, and the
+ * avatar is drawn around its hips, so a seated person placed by the feet was drawn half a metre forward.
+ */
+export function feetToHips(world: PoseLandmark[] | undefined, camera: CameraCalibration): WorldFloorPoint | undefined {
+  const r = camera.geometry?.worldFromCamera;
+  if (!world || world.length < 33 || !r || r.length !== 9) return;
+  const usable = (i: number) => { const p = world[i]; return !!p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z) && (p.visibility ?? 1) >= 0.5; };
+  // Both feet: a walking stride with one foot seen would otherwise read as hips 0.3 m behind it.
+  if (![29, 31].some(usable) || ![30, 32].some(usable)) return;
+  const feet = [29, 30, 31, 32].filter(usable).map(i => world[i]);
+  const hips = [world[23], world[24]], mean = (points: PoseLandmark[], key: "x" | "y" | "z") => points.reduce((sum, p) => sum + (p[key] ?? 0), 0) / points.length;
+  if (!hips.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.z))) return;
+  const d = { x: mean(hips, "x") - mean(feet, "x"), y: mean(hips, "y") - mean(feet, "y"), z: mean(hips, "z") - mean(feet, "z") };
+  // Only for a seated body: hips about 0.9 m above the feet standing, about half that on a chair. Standing, the
+  // horizontal part is mostly the camera-alignment error of the 3D body, not a real offset.
+  const up = r[3] * d.x + r[4] * d.y + r[5] * d.z, offset = { x: r[0] * d.x + r[1] * d.y + r[2] * d.z, z: r[6] * d.x + r[7] * d.y + r[8] * d.z };
+  return Number.isFinite(up) && up < 0.7 && Number.isFinite(offset.x) && Number.isFinite(offset.z) ? offset : undefined;
+}
+/** Where the torso alone places this person (hip), when it can; for diagnostics and the feet check. */
+export function torsoPosition(pose: PoseLandmark[], camera: CameraCalibration, navigation: Navigation): { x: number; z: number; reason?: string } | undefined {
+  if (!camera.geometry) return;
+  const result = torsoEstimate(pose, camera, camera.geometry, navigation);
+  return result.candidate ? { x: result.candidate.position.x, z: result.candidate.position.z } : result.reason ? { x: NaN, z: NaN, reason: result.reason } : undefined;
+}
+function feetContradictTorso(floor: PositionDetection, pose: PoseLandmark[], camera: CameraCalibration, navigation: Navigation): boolean {
+  const geometry = camera.geometry;
+  if (!geometry || floor.confidence >= 0.85) return false;
+  const result = torsoEstimate(pose, camera, geometry, navigation), torso = result.candidate;
+  // A clearly seen torso that cannot belong to an upright body on this floor means the whole skeleton is misplaced
+  // (typically a body cut off by the image edge, squeezed into the picture), feet included.
+  if (result.implausible) return true;
+  if (!torso) return false;
+  const c = geometry.center, feet = Math.hypot(floor.x - c.x, floor.z - c.z), body = Math.hypot(torso.position.x - c.x, torso.position.z - c.z);
+  return body > 0.3 && Math.abs(feet - body) > Math.max(0.6, 0.35 * body);
+}
 /** Monocular depth from visible bilateral landmarks and adult size priors. Always an estimate. */
 function upperBodyEstimate(pose: PoseLandmark[], camera: CameraCalibration, navigation: Navigation, profile?: PersonProfile): PositionResult {
   const geometry = camera.geometry;
@@ -128,7 +172,8 @@ function upperBodyEstimate(pose: PoseLandmark[], camera: CameraCalibration, navi
     const a = pose[pair.a], b = pose[pair.b];
     if (!visible(a, 0.75) || !visible(b, 0.75)) continue;
     // A body turned sideways shrinks the apparent shoulder width and would place the person too far away.
-    if (Number.isFinite(a.z) && Number.isFinite(b.z) && Math.abs(a.z! - b.z!) > 0.6 * Math.abs(a.x - b.x)) continue;
+    // Without depth per point (a pose read from a box) the turn cannot be checked, so the shoulder width is not used.
+    if (!Number.isFinite(a.z) || !Number.isFinite(b.z) || Math.abs(a.z! - b.z!) > 0.6 * Math.abs(a.x - b.x)) continue;
     const left = cameraSlope(camera, a), right = cameraSlope(camera, b);
     if (!left || !right) continue;
     const span = Math.hypot(right[0] - left[0], right[1] - left[1]);
@@ -166,7 +211,7 @@ const TORSO_HEIGHT = 0.5;
  * Shoulder-to-hip height is unchanged when a person turns, unlike shoulder width or eye spacing,
  * so this works for side and back views. Solves t_s·r_s − t_h·r_h = (0, L, 0) for an upright torso.
  */
-function torsoEstimate(pose: PoseLandmark[], camera: CameraCalibration, geometry: CameraGeometry, navigation: Navigation): { candidate?: Candidate; reason?: string } {
+function torsoEstimate(pose: PoseLandmark[], camera: CameraCalibration, geometry: CameraGeometry, navigation: Navigation): { candidate?: Candidate; reason?: string; implausible?: boolean } {
   const sides = [[11, 23], [12, 24]].filter(([s, h]) => visible(pose[s], 0.6) && visible(pose[h], 0.6));
   if (!sides.length) return {};
   const mean = (index: 0 | 1) => ({ x: sides.reduce((sum, side) => sum + pose[side[index]].x, 0) / sides.length, y: sides.reduce((sum, side) => sum + pose[side[index]].y, 0) / sides.length });
@@ -181,7 +226,7 @@ function torsoEstimate(pose: PoseLandmark[], camera: CameraCalibration, geometry
   const b1 = rs.y * TORSO_HEIGHT, b2 = -rh.y * TORSO_HEIGHT, determinant = a11 * a22 - a12 * a12;
   if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-9) return {};
   const ts = (b1 * a22 - a12 * b2) / determinant, th = (a11 * b2 - a12 * b1) / determinant;
-  if (!(ts > 0.25 && th > 0.25 && ts < 10 && th < 10)) return { reason: "The torso distance estimate is outside the supported camera range." };
+  if (!(ts > 0.25 && th > 0.25 && ts < 10 && th < 10)) return { reason: "The torso distance estimate is outside the supported camera range.", implausible: true };
   const residual = Math.hypot(ts * rs.x - th * rh.x, ts * rs.y - th * rh.y - TORSO_HEIGHT, ts * rs.z - th * rh.z);
   if (residual > 0.35 * TORSO_HEIGHT) return { reason: "The torso is leaning too far to estimate its distance. Show the feet for a floor measurement." };
   const hip = { x: geometry.center.x + th * rh.x, y: geometry.center.y + th * rh.y, z: geometry.center.z + th * rh.z };
@@ -344,8 +389,10 @@ export function locateBox(box: ImageDetection, camera: CameraCalibration, naviga
 /** `profile` carries what this person's earlier floor measurements revealed about their height. */
 export function locatePerson(pose: PoseLandmark[], camera: CameraCalibration, navigation: Navigation, profile?: PersonProfile): PositionResult {
   const floor = floorDetection(pose, camera, navigation);
-  if (floor.detection) return floor;
-  // Feet that project badly (e.g. behind furniture) fall back to the body estimate, which is labelled as estimated.
+  const contradicted = !!floor.detection && feetContradictTorso(floor.detection, pose, camera, navigation);
+  if (floor.detection && !contradicted) return floor;
+  // Feet that project badly (e.g. behind furniture) fall back to the body estimate, which is labelled as estimated;
+  // feet the torso contradicted are not used even when no estimate is possible.
   const estimate = upperBodyEstimate(pose, camera, navigation, profile);
-  return estimate.detection || !feetVisible(pose) ? estimate : floor;
+  return estimate.detection || contradicted || !feetVisible(pose) ? estimate : floor;
 }
