@@ -1,0 +1,193 @@
+{
+  "description": "Test vectors for the room Y-up to contract Z-up conversion (services/space-api LocalizationExport, Python mirror in T10). Input: saved camera geometry (worldFromCamera = row-major 3x3, OpenCV camera axes to the room's right-handed Y-up metre frame; center in that frame) and the room floor height floorY. Output: contract T_world_from_camera, row-major 4x4 = M * [[R,C],[0,0,0,1]] with M = [[1,0,0,0],[0,0,-1,0],[0,1,0,-floorY],[0,0,0,1]].",
+  "cases": [
+    {
+      "name": "identity",
+      "note": "Identity rotation (camera upside down: its y-down axis points up). Z-up: x'=x, y'=-z, z'=y.",
+      "floorY": 0,
+      "center": {
+        "x": 0,
+        "y": 1.5,
+        "z": 0
+      },
+      "worldFromCamera": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "T_world_from_camera": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          -1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          1.5
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    {
+      "name": "level_along_plus_x",
+      "note": "Level camera 1.5 m above a floor at y=0.3 looking along +X; in Z-up it still looks along +X, image down = -Z.",
+      "floorY": 0.3,
+      "center": {
+        "x": 2,
+        "y": 1.8,
+        "z": -1
+      },
+      "worldFromCamera": [
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        -1.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      "T_world_from_camera": [
+        [
+          0.0,
+          0.0,
+          1.0,
+          2.0
+        ],
+        [
+          -1.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          0.0,
+          -1.0,
+          0.0,
+          1.5
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    {
+      "name": "tilted_corner_camera",
+      "note": "Corner camera 2.45 m high looking down at floor point (0.2,0,1.8) Y-up = (0.2,-1.8,0) Z-up.",
+      "floorY": 0,
+      "center": {
+        "x": 2.1,
+        "y": 2.45,
+        "z": -1.3
+      },
+      "worldFromCamera": [
+        -0.852601252410943,
+        0.29201087319299,
+        -0.433359843922299,
+        0.0,
+        -0.829298333751091,
+        -0.558806114531386,
+        -0.522562057929287,
+        -0.476438793104352,
+        0.707060797978488
+      ],
+      "T_world_from_camera": [
+        [
+          -0.852601252411,
+          0.292010873193,
+          -0.433359843922,
+          2.1
+        ],
+        [
+          0.522562057929,
+          0.476438793104,
+          -0.707060797978,
+          1.3
+        ],
+        [
+          0.0,
+          -0.829298333751,
+          -0.558806114531,
+          2.45
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    {
+      "name": "tilted_raised_floor",
+      "note": "Floor at y=0.7: the camera height above the floor, 2.4 m, is T[2][3].",
+      "floorY": 0.7,
+      "center": {
+        "x": -2.4,
+        "y": 3.1,
+        "z": -1.6
+      },
+      "worldFromCamera": [
+        -0.8,
+        -0.282352941176471,
+        0.529411764705882,
+        0.0,
+        -0.882352941176471,
+        -0.470588235294118,
+        0.6,
+        -0.376470588235294,
+        0.705882352941176
+      ],
+      "T_world_from_camera": [
+        [
+          -0.8,
+          -0.282352941176,
+          0.529411764706,
+          -2.4
+        ],
+        [
+          -0.6,
+          0.376470588235,
+          -0.705882352941,
+          1.6
+        ],
+        [
+          0.0,
+          -0.882352941176,
+          -0.470588235294,
+          2.4
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  ]
+}
