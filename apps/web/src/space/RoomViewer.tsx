@@ -6,6 +6,7 @@ import * as trackingApi from "./tracking/api";
 import { PeopleAvatarPicker } from "./PeopleAvatarPicker";
 import { PeopleFusion, sharedPeople, type CameraObservation } from "./tracking/fusion";
 import type { CameraCalibration, LiveCameraState, TrackingSnapshot, WorldPerson } from "./tracking/types";
+import { DEFAULT_DISPLAY_MODE, DISPLAY_MODES, RateMeter, type DisplayMode } from "./tracking/interpolation";
 import "./style.css";
 import "./viewer.css";
 
@@ -20,12 +21,17 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
   camerasRef.current = cameras;
   const [showReferences, setShowReferences] = useState(true);
   const [showCameraPositions, setShowCameraPositions] = useState(true);
+  /** Measured update rates of the live people, refreshed once a second. */
+  const [rates, setRates] = useState<{ cameraHz: number; fixHz: number; renderHz: number; ingestMs: number; mode: DisplayMode } | null>(null);
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const view = jobId && host.current ? new RoomRenderer(host.current) : undefined;
     renderer.current = view;
     if (view) view.onStatus = setStatus;
+    // `#room-viewer?job=…&display=off|interpolate|predict` compares how markers move between measurements.
+    const requested = new URLSearchParams(location.hash.split("?")[1] || "").get("display") as DisplayMode | null;
+    view?.setDisplayMode(requested && DISPLAY_MODES.includes(requested) ? requested : DEFAULT_DISPLAY_MODE);
     const load = async () => {
       try {
         if (!jobId) { const list = await api.jobs(controller.signal); if (active) setRooms(list.filter(job => ["READY", "IMPORTED"].includes(job.state) && job.manifestUrl)); return; }
@@ -77,14 +83,19 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
     let active = true, timer: ReturnType<typeof setTimeout> | undefined, lastSuccess = Date.now();
     const controller = new AbortController();
     let remote: CameraObservation[] = [], failure = "";
+    // Per camera: capture time of the newest frame seen. A server snapshot's capture time is rebuilt from its age on every
+    // poll and wobbles by the request time, so only a step of more than 100 ms is a new frame.
+    const newest = new Map<string, number>(), cameraRate = new RateMeter(), ages: number[] = [];
     // Cameras running in this browser are read directly: fresher than the server's copy, and they carry the body pose
     // that makes an avatar repeat the person's movement. A failed request no longer wipes everyone off the room.
     const show = () => {
       if (!active) return;
       const now = Date.now(), local = sharedPeople(jobId).observations(now), seen = [...local, ...remote.filter(camera => camera.expiresAt > now && !local.some(own => own.cameraId === camera.cameraId))];
+      let fresh = false;
+      for (const camera of seen) if (camera.capturedAt !== undefined && camera.capturedAt > (newest.get(camera.cameraId) ?? -Infinity) + 100) { newest.set(camera.cameraId, camera.capturedAt); cameraRate.tick(now); fresh = true; }
       // One marker per person: cameras that see the same person are combined where their views cross.
       const observations = fusion.current.update(seen, now);
-      renderer.current?.setPeople(observations); setPeople(observations); setCameraCount(seen.length); setTrackingError(seen.length ? "" : failure);
+      renderer.current?.setPeople(observations, fresh); setPeople(observations); setCameraCount(seen.length); setTrackingError(seen.length ? "" : failure);
     };
     // Shown the moment a camera here has a new frame, not at the next quarter-second poll.
     const unsubscribe = sharedPeople(jobId).subscribe(show);
@@ -108,8 +119,14 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
     const expiry = setInterval(() => {
       setPeople(current => current.some(person => person.expiresAt <= Date.now()) ? current.filter(person => person.expiresAt > Date.now()) : current);
       if (Date.now() - lastSuccess >= 3000 && !sharedPeople(jobId).observations(Date.now()).length) setCameraCount(0);
+      // Sampled at a random phase to the frames, the newest measurement's age averages to the ingest-to-render latency.
+      const latest = Math.max(...newest.values()); if (Number.isFinite(latest) && Date.now() - latest < 3000) ages.push(Date.now() - latest); if (ages.length > 25) ages.shift();
     }, 200);
-    return () => { active = false; unsubscribe(); controller.abort(); clearTimeout(timer); clearInterval(expiry); renderer.current?.setPeople([]); };
+    const report = setInterval(() => {
+      const stats = renderer.current?.displayStats(), cameras = Math.max(1, [...newest.values()].filter(at => Date.now() - at < 3000).length);
+      if (stats) setRates({ cameraHz: cameraRate.hz(Date.now()) / cameras, fixHz: stats.fixHz, renderHz: stats.renderHz, ingestMs: ages.length ? ages.reduce((a, b) => a + b, 0) / ages.length : NaN, mode: stats.mode });
+    }, 1000);
+    return () => { active = false; unsubscribe(); controller.abort(); clearTimeout(timer); clearInterval(expiry); clearInterval(report); setRates(null); renderer.current?.setPeople([]); };
   }, [scene, live, jobId]);
   const walk = async () => {
     try { setError(""); await renderer.current?.walk(); setWalking(true); }
@@ -158,7 +175,8 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
       </div>
       <div className="room-explorer-status" role="status">{loading ? "Downloading reconstructed room…" : status}</div>
       {error && <p className="room-error room-explorer-error" role="alert">{error} <a href={`#rooms?job=${jobId}`}>Open setup</a></p>}
-      {!imported && <div className="room-explorer-live"><label><input type="checkbox" checked={live} onChange={e => setLive(e.target.checked)} /> Live human markers</label>{scene && <span>{people.length - estimatedCount} floor-based · {estimatedCount} estimated · {cameraCount} active camera{cameraCount === 1 ? "" : "s"}</span>}{live && !cameraCount && !loading && <a href={`#room-tracking?job=${jobId}`}>{cameras.length ? "Camera controls" : "Connect a camera"}</a>}
+      {!imported && <div className="room-explorer-live"><label><input type="checkbox" checked={live} onChange={e => setLive(e.target.checked)} /> Live human markers</label>{scene && <span>{people.length - estimatedCount} floor-based · {estimatedCount} estimated · {cameraCount} active camera{cameraCount === 1 ? "" : "s"}</span>}
+        {scene && live && rates && cameraCount > 0 && <span className="room-explorer-rates" title="Measured: new frames per camera, new combined positions, frames drawn (each one moves the markers unless motion is off), and the age of the newest measurement when drawn (exposure time not included).">Measured {rates.cameraHz.toFixed(1)} Hz per camera · positions {rates.fixHz.toFixed(1)} Hz · drawn {rates.renderHz.toFixed(0)} Hz ({rates.mode === "off" ? "no motion between measurements" : rates.mode}){Number.isFinite(rates.ingestMs) ? ` · ingest-to-render ${Math.round(rates.ingestMs)} ms` : ""}</span>}{live && !cameraCount && !loading && <a href={`#room-tracking?job=${jobId}`}>{cameras.length ? "Camera controls" : "Connect a camera"}</a>}
         <PeopleAvatarPicker renderer={renderer} ready={!!scene} /></div>}
     </section>
     {imported && <p className="room-help">Imported Gaussian PLY · uncalibrated units · orbit viewing only. Walking, collision calibration and live camera localization require a reconstructed room.</p>}

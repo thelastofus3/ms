@@ -18,9 +18,13 @@ import { PeopleFusion, type CameraObservation } from "../fusion";
 import type { CameraCalibration, DetectorInput, DetectorOutput } from "../types";
 import { scenarios, type ActorState } from "./scenarios";
 import { summarize, type Frame, type InView } from "./metrics";
+import { drawRoom, type DisplayRates } from "./display";
+import { DISPLAY_MODES, type DisplayMode } from "../interpolation";
 
 type BenchCamera = CameraCalibration & { geometry: NonNullable<CameraCalibration["geometry"]> };
-type Options = { latency?: number; data: string; avatar: string; scenario?: string; fps?: number; seconds?: number; save?: number[]; cameras?: string[]; perturb?: number };
+type Options = { latency?: number; data: string; avatar: string; scenario?: string; fps?: number; seconds?: number; save?: number[]; cameras?: string[]; perturb?: number;
+  /** Judge what the room viewer draws in this mode (fusion on every camera result, markers moved every drawn frame) instead of the fusion at each judged moment. */
+  display?: DisplayMode | "chase" };
 const SCALE = 1.7; // undistorted render covers this much more than the output, so barrel distortion has pixels to pull in
 
 /** One webcam: its own WebGL context, room copy and avatars, so the splat sort always matches its own view. */
@@ -179,7 +183,7 @@ export async function run(options: Options) {
     });
     // Each camera works like the app: the next frame is taken once the last one is analysed, and its result is usable
     // only when that analysis is done. A slower detector therefore means fewer and older positions, as it does live.
-    type Done = { ready: number; tracked: ReturnType<PersonTracker["update"]>; observation: CameraObservation; raw: NonNullable<Frame["raw"]>[string] };
+    type Done = { shot: number; ready: number; tracked: ReturnType<PersonTracker["update"]>; observation: CameraObservation; raw: NonNullable<Frame["raw"]>[string] };
     const timeline: Done[][] = views.map(() => []), next = views.map((_, c) => c * 0.13);
     for (let shot = 0; ; shot++) {
       const c = next.indexOf(Math.min(...next)), t = next[c], view = views[c];
@@ -200,7 +204,7 @@ export async function run(options: Options) {
         return body && { ...body, hipHeight: measureHipHeight(result.landmarks[person.poseIndex!], camera, { x: person.position.x, z: person.position.z }, navigation.floorY) };
       };
       const observation: CameraObservation = { cameraId: camera.id, name: camera.name, people: tracked.map(p => ({ ...p, body: bodyOf(p) })), expiresAt: timestamp + 3000, capturedAt: timestamp, center: { x: camera.geometry.center.x, z: camera.geometry.center.z }, height: camera.geometry.center.y - navigation.floorY };
-      timeline[c].push({ ready: t + took, tracked, observation, raw });
+      timeline[c].push({ shot: t, ready: t + took, tracked, observation, raw });
       // Taking and handing over the next frame costs a little on top of the analysis.
       next[c] = t + Math.max(took, 0.05) + 0.03;
     }
@@ -221,8 +225,19 @@ export async function run(options: Options) {
       outputs.fused = fusion.update(latest.flatMap(done => done ? [done.observation] : []), shown).map(p => ({ id: p.id, x: p.position.x, z: p.position.z, method: p.positionMethod }));
       frames.push({ t: T, truth, outputs, raw });
     }
+    // Every way of drawing, from the same camera results: "chase" is the viewer before render-time interpolation.
+    const finished = timeline.flatMap((list, c) => list.map(done => ({ camera: c, shot: done.shot, ready: done.ready, observation: done.observation })));
+    const walking = (time: number) => at(time).some(actor => actor.mode === "walk" && !actor.settling), display: Record<string, DisplayRates> = {}, modes = ["chase", ...DISPLAY_MODES] as const;
+    for (const mode of modes) {
+      const drawn = drawRoom(finished, views.length, mode, duration, base, frames.map(frame => frame.t), walking);
+      display[mode] = drawn.rates; frames.forEach((frame, i) => { frame.outputs[`shown-${mode}`] = drawn.judged[i]; });
+    }
+    if (options.display) frames.forEach(frame => { frame.outputs.tracked = frame.outputs.fused; frame.outputs.fused = frame.outputs[`shown-${options.display}`]; });
+    const outputs = ["fused", ...known.map(c => c.name), ...(options.display ? ["tracked"] : []), ...modes.map(mode => `shown-${mode}`)];
     const latency = inference / Math.max(1, shots) / 1000;
-    results[scenario.name] = { summary: Object.fromEntries(["fused", ...known.map(c => c.name)].map(name => [name, summarize(frames, name)])), frames, inferenceMs: latency * 1000 };
+    results[scenario.name] = { summary: Object.fromEntries(outputs.map(name => [name, summarize(frames, name)])), frames, inferenceMs: latency * 1000, display,
+      // The camera results themselves, so ways of drawing can be compared offline (`drawRoom`) without rendering again.
+      finished: finished.map(({ observation, ...rest }) => ({ ...rest, observation: { ...observation, people: observation.people.map(({ body: _, ...person }) => person) } })) };
   }
   views.forEach(v => v.avatars.forEach(a => a.dispose())); detectors.forEach(d => d.dispose());
   return { results, saved, avatarHeight: restHeight, cameras: known.map(c => c.name) };
