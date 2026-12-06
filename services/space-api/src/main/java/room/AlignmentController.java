@@ -25,7 +25,21 @@ public class AlignmentController {
     private final TrackingController tracking;
     private final RoomQuotaService quota;
     private final TransactionTemplate tx;
-    public record Request(String name,UUID cameraId,Integer sceneVersion,Integer imageWidth,Integer imageHeight,String imageDataUrl) {}
+    public record Request(String name,UUID cameraId,Integer sceneVersion,Integer imageWidth,Integer imageHeight,String imageDataUrl,String frameId) {}
+    private static final java.util.regex.Pattern FRAME_ID=java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1,128}");
+    private static final Map<String,String> STAGES=Map.of("load_room_map","loading_map","extract_features","extracting","match_room","matching",
+            "estimate_pose","estimating_pose","validate_pose","validating");
+    /** Public contract status, derived from the stored state, worker stage and failure code (never stored). */
+    static String publicStatus(String state,String stage,String errorCode) {
+        return switch(state==null ? "":state) {
+            case "QUEUED" -> "queued";
+            case "RUNNING" -> stage==null ? "loading_map":STAGES.getOrDefault(stage,"loading_map");
+            case "READY" -> "localized";
+            case "APPLIED" -> "applied";
+            case "CANCELLED" -> "cancelled";
+            default -> "WORKER_TIMEOUT".equals(errorCode) ? "timeout":"failed";
+        };
+    }
 
     public AlignmentController(JdbcTemplate db,ObjectStorage storage,ObjectMapper json,TrackingController tracking,PlatformTransactionManager manager,RoomQuotaService quota) {
         this.db=db;this.storage=storage;this.json=json;this.tracking=tracking;this.tx=new TransactionTemplate(manager);this.quota=quota;
@@ -44,9 +58,20 @@ public class AlignmentController {
     }
     private Map<String,Object> view(Map<String,Object> row) {
         var result=new LinkedHashMap<String,Object>();result.put("id",row.get("id"));result.put("state",row.get("state"));
-        result.put("stage",row.get("stage"));result.put("error",row.get("error"));result.put("createdAt",((Timestamp)row.get("created_at")).toInstant().toString());
-        result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());
-        try { result.put("progress",row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString())); }
+        result.put("stage",row.get("stage"));result.put("error",row.get("error"));String code=(String)row.get("error_code");result.put("errorCode",code);
+        result.put("status",publicStatus((String)row.get("state"),(String)row.get("stage"),code));
+        var created=((Timestamp)row.get("created_at")).toInstant();result.put("createdAt",created.toString());
+        result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());result.put("deadlineAt",created.plusSeconds(600).toString());
+        result.put("frameId",row.get("frame_id"));
+        try {
+            result.put("progress",row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString()));
+            result.put("timings",row.get("timings")==null ? json.createObjectNode():json.readTree(row.get("timings").toString()));
+            JsonNode diagnostics=row.get("diagnostics")==null ? null:json.readTree(row.get("diagnostics").toString());
+            if(diagnostics!=null && diagnostics.isNull())diagnostics=null;
+            result.put("diagnostics",diagnostics);
+            var method=diagnostics==null ? null:diagnostics.path("method");
+            result.put("method",method!=null && method.isTextual() ? method.asText():null);
+        }
         catch(java.io.IOException e) { throw new IllegalStateException("Invalid camera progress",e); }
         return result;
     }
@@ -81,6 +106,9 @@ public class AlignmentController {
     private void expire(UUID job) {
         db.queryForList("""
             UPDATE room_camera_alignments a SET state='FAILED',stage='expired',error='Camera alignment expired or its room/camera setup changed. Align automatically again.',
+              error_code=CASE WHEN a.created_at<=now()-interval '10 minutes' OR (a.state='RUNNING' AND a.lease_until<=now()) THEN 'WORKER_TIMEOUT'
+                WHEN a.scene_version<>(SELECT version FROM room_versions WHERE job_id=a.job_id ORDER BY version DESC LIMIT 1) THEN 'SCENE_MISMATCH'
+                ELSE 'CALIBRATION_CHANGED' END,
               lease_token=NULL,lease_until=NULL,result=NULL,updated_at=now()
             WHERE a.job_id=? AND a.state IN ('QUEUED','RUNNING','READY') AND (
               a.created_at<=now()-interval '10 minutes' OR
@@ -94,6 +122,8 @@ public class AlignmentController {
         if(body==null || body.name()==null || body.name().trim().isEmpty() || body.name().trim().length()>100 || body.sceneVersion()==null || body.sceneVersion()<1 ||
                 body.imageWidth()==null || body.imageHeight()==null || body.imageWidth()<32 || body.imageHeight()<32 || body.imageWidth()>4096 || body.imageHeight()>4096)
             throw new IllegalArgumentException("Supply a camera name, current scene version and original live dimensions from 32 to 4096 pixels.");
+        if(body.frameId()!=null && !FRAME_ID.matcher(body.frameId()).matches())
+            throw new IllegalArgumentException("A frame id has 1 to 128 letters, digits or the characters : . _ -");
         String data=body.imageDataUrl(),prefix="data:image/jpeg;base64,";
         if(data==null || !data.startsWith(prefix) || data.length()>prefix.length()+((MAX_JPEG_BYTES+2)/3)*4)
             throw new IllegalArgumentException("Send one JPEG camera snapshot of at most 2 MiB.");
@@ -137,8 +167,8 @@ public class AlignmentController {
                     throw new IllegalArgumentException("A room can have at most 16 tracking cameras.");
                 written[0]=true;storage.writeJpeg(key,frame);
                 writeSucceeded[0]=true;
-                db.update("INSERT INTO room_camera_alignments(id,job_id,camera_id,camera_revision,name,scene_version,image_width,image_height,frame_key,manifest_key) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        id,job,body.cameraId(),revision,body.name().trim(),body.sceneVersion(),body.imageWidth(),body.imageHeight(),key,scene.manifestKey());
+                db.update("INSERT INTO room_camera_alignments(id,job_id,camera_id,camera_revision,name,scene_version,image_width,image_height,frame_key,manifest_key,frame_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        id,job,body.cameraId(),revision,body.name().trim(),body.sceneVersion(),body.imageWidth(),body.imageHeight(),key,scene.manifestKey(),body.frameId());
                 return view(alignment(job,id,false));
             });
         } catch(RuntimeException e) {
@@ -165,7 +195,7 @@ public class AlignmentController {
     public Map<String,Object> cancel(@PathVariable UUID job,@PathVariable UUID id,HttpServletRequest request) {
         var result=tx.execute(status -> {
             ownedJob(job,owner(request),true);var row=alignment(job,id,true);
-            if(Set.of("QUEUED","RUNNING","READY").contains(row.get("state")))db.update("UPDATE room_camera_alignments SET state='CANCELLED',stage='cancelled',error=NULL,result=NULL,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=? AND job_id=? AND state IN ('QUEUED','RUNNING','READY')",id,job);
+            if(Set.of("QUEUED","RUNNING","READY").contains(row.get("state")))db.update("UPDATE room_camera_alignments SET state='CANCELLED',stage='cancelled',error=NULL,error_code='CANCELLED',result=NULL,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=? AND job_id=? AND state IN ('QUEUED','RUNNING','READY')",id,job);
             return view(alignment(job,id,false));
         });
         cleanupFrames(job);return result;

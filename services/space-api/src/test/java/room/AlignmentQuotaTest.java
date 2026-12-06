@@ -47,7 +47,8 @@ class AlignmentQuotaTest {
         db.execute("CREATE TABLE room_camera_alignments(id uuid PRIMARY KEY,job_id uuid,camera_id uuid,camera_revision uuid,"+
                 "name text,scene_version int,image_width int,image_height int,frame_key text,manifest_key text,state text DEFAULT 'QUEUED',"+
                 "stage text DEFAULT 'queued',error text,progress text,result text,lease_token uuid,lease_until timestamp with time zone,"+
-                "frame_deleted_at timestamp,created_at timestamp DEFAULT now(),updated_at timestamp DEFAULT now(),applied_camera_id uuid)");
+                "frame_deleted_at timestamp,created_at timestamp DEFAULT now(),updated_at timestamp DEFAULT now(),applied_camera_id uuid,"+
+                "error_code text,timings text DEFAULT '{}',diagnostics text,frame_id text)");
         db.update("INSERT INTO room_jobs(id,owner,state) VALUES(?,?,'READY')",job,owner);
         var manager=new DataSourceTransactionManager(source) {
             @Override protected void doCommit(DefaultTransactionStatus status) {
@@ -86,7 +87,7 @@ class AlignmentQuotaTest {
 
     AlignmentController.Request body() throws Exception {
         var output=new ByteArrayOutputStream();ImageIO.write(new BufferedImage(32,32,BufferedImage.TYPE_INT_RGB),"jpg",output);
-        return new AlignmentController.Request("Camera",null,1,32,32,"data:image/jpeg;base64,"+Base64.getEncoder().encodeToString(output.toByteArray()));
+        return new AlignmentController.Request("Camera",null,1,32,32,"data:image/jpeg;base64,"+Base64.getEncoder().encodeToString(output.toByteArray()),"frame:1");
     }
     UUID frame(String state,boolean alreadyDeleted) {
         UUID id=UUID.randomUUID();String key="camera-alignments/"+job+"/"+id+".jpg";
@@ -140,6 +141,7 @@ class AlignmentQuotaTest {
         UUID id=frame("RUNNING",false);
         controller.cancel(job,id,request);
         assertEquals("CANCELLED",db.queryForObject("SELECT state FROM room_camera_alignments WHERE id=?",String.class,id));
+        assertEquals("CANCELLED",db.queryForObject("SELECT error_code FROM room_camera_alignments WHERE id=?",String.class,id));
         assertTrue(objects.isEmpty());assertTrue(allocations.isEmpty());
     }
     @Test void absentFrameAllocationReleaseIsRetriedIfReconciliationFailed() {
@@ -150,6 +152,18 @@ class AlignmentQuotaTest {
         controller.status(job,id,request);
         assertTrue(objects.isEmpty());assertEquals(1,allocations.size());
         controller.status(job,id,request);
+        assertTrue(allocations.isEmpty());
+    }
+    @Test void createdAlignmentExposesFrameIdStatusAndEmptyDiagnostics() throws Exception {
+        var view=controller.create(job,body(),request);
+        assertEquals("frame:1",view.get("frameId"));assertEquals("queued",view.get("status"));assertNull(view.get("errorCode"));
+        assertNull(view.get("diagnostics"));assertNull(view.get("method"));assertEquals(0,((com.fasterxml.jackson.databind.JsonNode)view.get("timings")).size());
+        assertEquals(java.time.Instant.parse((String)view.get("createdAt")).plusSeconds(600).toString(),view.get("deadlineAt"));
+    }
+    @Test void invalidFrameIdIsRejectedBeforeReservation() throws Exception {
+        var valid=body();
+        var invalid=new AlignmentController.Request(valid.name(),null,1,32,32,valid.imageDataUrl(),"../etc");
+        assertThrows(IllegalArgumentException.class,() -> controller.create(job,invalid,request));
         assertTrue(allocations.isEmpty());
     }
     @Test void successfulFrameWriteConfirmsExactBytesWithoutChangingItsReservation() throws Exception {

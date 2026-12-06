@@ -69,7 +69,7 @@ def solve_pose(input_path, output_path):
         initialFocal=float(data["focal"]), maxError=float(data["max_error"]))
 
 
-def validated_registration(result, image_points, manifest, size, live_size, strong=False):
+def validated_registration(result, image_points, manifest, size, live_size, strong=False, **options):
     mask = np.asarray(result["inliers"], dtype=bool)
     if mask.any():
         normalized = image_points[mask] / list(size)
@@ -77,10 +77,10 @@ def validated_registration(result, image_points, manifest, size, live_size, stro
     else:
         span = None
     try:
-        value = original_validate(result, image_points, manifest, size, live_size, strong)
+        value = original_validate(result, image_points, manifest, size, live_size, strong, **options)
     except loc.LocalizationError as failure:
         log("validation_rejected", strong=strong, inliers=int(mask.sum()), total=len(mask), span=span,
-            params=result["params"], reason=str(failure))
+            params=result["params"], code=failure.code, reason=str(failure))
         raise
     log("validation_passed", inliers=int(mask.sum()), span=span, center=value["geometry"]["center"])
     return value

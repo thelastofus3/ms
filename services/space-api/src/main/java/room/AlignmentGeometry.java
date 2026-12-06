@@ -34,6 +34,7 @@ final class AlignmentGeometry {
         var inliers=g.path("inliers");double reprojection=number(g,"reprojectionErrorPx");
         if(!inliers.isIntegralNumber() || !inliers.canConvertToInt() || inliers.asInt()<30 || reprojection<0 || reprojection>5)
             throw new IllegalArgumentException("Camera alignment needs at least 30 reliable background matches and at most five pixels of reprojection error.");
+        optional(g);
         var homography=array(result.path("homography"),9);double[] h=new double[9];for(int i=0;i<9;i++)h[i]=homography.get(i).asDouble();
         double[] normalized=new double[9];
         for(int row=0;row<3;row++) {
@@ -52,6 +53,22 @@ final class AlignmentGeometry {
         }
         double error=number(result,"fitErrorMeters");if(error<0 || error>0.2)throw invalid();
         return new Result(((ObjectNode)g).deepCopy(),homography.deepCopy(),((ArrayNode)points).deepCopy(),error);
+    }
+    static final java.util.Set<String> METHODS=java.util.Set.of("sift_pnp","aliked_lightglue_pnp","apriltag_pnp","floor_points_homography"),
+            INTRINSICS_SOURCES=java.util.Set.of("self_fitted","supplied","floor_points");
+    /** Diagnostic fields are optional (older results lack them), but a present value must be valid. */
+    private static void optional(JsonNode g) {
+        var method=g.get("method");
+        if(method!=null && (!method.isTextual() || !METHODS.contains(method.asText())))throw new IllegalArgumentException("Aligned camera names an unknown localization method.");
+        var source=g.get("intrinsicsSource");
+        if(source!=null && (!source.isTextual() || !INTRINSICS_SOURCES.contains(source.asText())))throw new IllegalArgumentException("Aligned camera names an unknown intrinsics source.");
+        if(g.has("inlierRatio")) { double ratio=number(g,"inlierRatio");if(ratio<0 || ratio>1)throw new IllegalArgumentException("Aligned camera inlier ratio must be between 0 and 1."); }
+        var localized=g.get("localizedAt");
+        if(localized!=null) {
+            if(!localized.isTextual() || localized.asText().length()>40)throw invalid();
+            try { java.time.Instant.parse(localized.asText()); }
+            catch(java.time.format.DateTimeParseException e) { throw invalid(); }
+        }
     }
     private static ArrayNode array(JsonNode node,int size) {
         if(!node.isArray() || node.size()!=size)throw invalid();
