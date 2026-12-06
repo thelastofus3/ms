@@ -1,3 +1,4 @@
+import { revokedAvatars } from "./recognition";
 import type { BodyPose, TrackedPerson, WorldFloorPoint, WorldPerson } from "./types";
 
 /** One camera's current people. `center` is the camera's floor-plan position when its geometry is known. */
@@ -42,7 +43,11 @@ function combine(items: Item[]): { x: number; z: number; sigma: number } {
 }
 type Identity = { id: number; members: Set<string>; x: number; z: number; seen: number; avatarId?: string;
   /** Per camera track: how much farther than its own estimate the person turned out to be once two cameras crossed. */
-  ratios?: Map<string, number> };
+  ratios?: Map<string, number>;
+  /** Per camera track: the avatar it last reported and when, so the name lives exactly as long as some track reports it. */
+  names?: Map<string, { avatarId: string; seen: number }> };
+/** A track that drops out for about one analysed frame keeps its name; longer, or reporting no name, it no longer names the person. */
+const NAME_FLICKER_MS = 600;
 
 /** Merges what several cameras see into one marker per person and keeps that person's number stable. */
 export class PeopleFusion {
@@ -161,9 +166,13 @@ export class PeopleFusion {
       // Calibration errors are shared between frames, so two cameras never justify a claim finer than about a decimetre.
       const uncertaintyMeters = floor ? undefined : group.length > 1 ? Math.min(3, Math.max(0.1, fused.sigma + 0.05)) : best.person.uncertaintyMeters;
       const source = group.length > 1 ? `${group.length} cameras` : best.camera.name;
-      // Any camera that saw the face names the person for all of them; the name then stays while the person is followed.
-      const named = group.filter(item => item.person.avatarId).sort((a, b) => a.covariance[0] + a.covariance[2] - b.covariance[0] - b.covariance[2])[0]?.person.avatarId;
-      if (named) identity.avatarId = named;
+      // Any camera that saw the face names the person for all of them, but only while some track still reports that name:
+      // a track that withdraws it (a different face, an opted-out avatar) or is gone for longer than a frame takes it away.
+      const names = identity.names ??= new Map();
+      for (const item of group) { const named = item.person.avatarId; if (named && !revokedAvatars.has(named)) names.set(item.key, { avatarId: named, seen: now }); else names.delete(item.key); }
+      for (const [key, name] of names) if (revokedAvatars.has(name.avatarId) || now - name.seen > NAME_FLICKER_MS) names.delete(key);
+      const reporter = group.filter(item => names.has(item.key)).sort((a, b) => a.covariance[0] + a.covariance[2] - b.covariance[0] - b.covariance[2])[0];
+      identity.avatarId = reporter ? names.get(reporter.key)!.avatarId : [...names.values()].sort((a, b) => b.seen - a.seen)[0]?.avatarId;
       const avatarId = identity.avatarId;
       // Two cameras crossing fix the distance of someone seen only as a box, and with it how high their head really is.
       const crowns = group.flatMap(item => {

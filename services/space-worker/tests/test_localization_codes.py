@@ -235,11 +235,12 @@ class Persistence(unittest.TestCase):
         self.assertEqual(database.calls[1][1][1:4], ["NO_MATCH", None, None])
         self.assertIn("error_code=%s", database.calls[0][0])
 
-    def test_expiry_assigns_timeout_or_worker_error(self):
+    def test_expiry_and_lapsed_leases_are_timeouts_like_the_api(self):
         database = FakeDatabase()
         with patch.object(localizer, "connect", database):
             localizer.expire_and_clean(None)
-        self.assertIn("THEN 'WORKER_TIMEOUT' ELSE 'WORKER_ERROR'", database.calls[0][0])
+        self.assertIn("error_code='WORKER_TIMEOUT'", database.calls[0][0])
+        self.assertNotIn("WORKER_ERROR", database.calls[0][0])
 
     def process(self, answers, manifest=None):
         lease = CopyLease()

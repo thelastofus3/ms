@@ -701,8 +701,8 @@ def expire_and_clean(storage):
     with connect() as db:
         db.execute("""UPDATE room_camera_alignments SET state='FAILED',stage='failed',
             error=CASE WHEN created_at<=now()-interval '10 minutes' THEN 'Automatic alignment expired after ten minutes. Retry with a wider room view.'
-            ELSE 'The camera alignment worker was interrupted. Retry automatic alignment.' END,
-            error_code=CASE WHEN created_at<=now()-interval '10 minutes' THEN 'WORKER_TIMEOUT' ELSE 'WORKER_ERROR' END,
+            ELSE 'The camera alignment worker did not finish in time. Retry automatic alignment.' END,
+            error_code='WORKER_TIMEOUT',
             lease_token=NULL,lease_until=NULL,result=NULL,updated_at=now()
             WHERE (state IN ('QUEUED','RUNNING','READY') AND created_at<=now()-interval '10 minutes')
                OR (state='RUNNING' AND (lease_until IS NULL OR lease_until<=now()))""")

@@ -33,7 +33,7 @@ export function alignmentStatus(alignment: Pick<CameraAlignment, "state" | "stag
     case "APPLIED": return "applied";
     case "CANCELLED": return "cancelled";
     case "FAILED": return alignment.errorCode === "WORKER_TIMEOUT" ? "timeout" : "failed";
-    case "RUNNING": return stageStatus[alignment.stage] ?? "queued";
+    case "RUNNING": return stageStatus[alignment.stage] ?? "loading_map";
     default: return "queued";
   }
 }
@@ -45,7 +45,7 @@ export const stageLabel = (stage: string) => stages[stage.toLowerCase()] || stag
 export const formatMs = (ms: number) => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)}m ${Math.floor(ms % 60000 / 1000)}s`;
 /** Per-stage durations in pipeline order (unknown stages after), skipping values that are not durations. */
 export function formatTimings(timings?: Record<string, number> | null): { stage: string; label: string; ms: number; text: string }[] {
-  const order = (stage: string) => { const index = ALIGNMENT_STEPS.indexOf(stage); return index < 0 ? ALIGNMENT_STEPS.length : index; };
+  const steps = ["queued", ...ALIGNMENT_STEPS], order = (stage: string) => { const index = steps.indexOf(stage); return index < 0 ? steps.length : index; };
   return Object.entries(timings ?? {}).filter(([, ms]) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0)
     .sort(([a], [b]) => order(a) - order(b) || a.localeCompare(b)).map(([stage, ms]) => ({ stage, label: stageLabel(stage), ms, text: formatMs(ms) }));
 }

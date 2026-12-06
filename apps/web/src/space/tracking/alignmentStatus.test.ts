@@ -29,13 +29,15 @@ describe("public alignment status", () => {
     const of = (state: Parameters<typeof alignmentStatus>[0]["state"], stage = "", errorCode?: string) => alignmentStatus({ state, stage, errorCode });
     expect(of("QUEUED", "queued")).toBe("queued");
     expect([of("RUNNING", "load_room_map"), of("RUNNING", "extract_features"), of("RUNNING", "match_room"), of("RUNNING", "estimate_pose"), of("RUNNING", "validate_pose")]).toEqual(["loading_map", "extracting", "matching", "estimating_pose", "validating"]);
+    // Like the API's publicStatus: a running job past the queue whose stage is unknown is loading the map.
+    expect([of("RUNNING"), of("RUNNING", "something_new")]).toEqual(["loading_map", "loading_map"]);
     expect([of("READY"), of("APPLIED"), of("CANCELLED"), of("FAILED", "", "WORKER_TIMEOUT"), of("FAILED", "", "NO_MATCH"), of("FAILED")]).toEqual(["localized", "applied", "cancelled", "timeout", "failed", "failed"]);
   });
 });
 
 describe("timings and ages", () => {
   it("orders stages as the pipeline runs and formats durations", () => {
-    expect(formatTimings({ validate_pose: 40, load_room_map: 1250, match_room: 65000, custom: 3, extract_features: 812.4 }).map(t => [t.stage, t.text])).toEqual([["load_room_map", "1.3 s"], ["extract_features", "812 ms"], ["match_room", "1m 5s"], ["validate_pose", "40 ms"], ["custom", "3 ms"]]);
+    expect(formatTimings({ validate_pose: 40, load_room_map: 1250, match_room: 65000, custom: 3, extract_features: 812.4, queued: 2000 }).map(t => [t.stage, t.text])).toEqual([["queued", "2.0 s"], ["load_room_map", "1.3 s"], ["extract_features", "812 ms"], ["match_room", "1m 5s"], ["validate_pose", "40 ms"], ["custom", "3 ms"]]);
   });
   it("skips values that are not durations", () => {
     expect(formatTimings({ a: -1, b: Number.NaN, c: "5" as unknown as number })).toEqual([]);

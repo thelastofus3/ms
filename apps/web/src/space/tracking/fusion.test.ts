@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PeopleFusion, SharedPeople, type CameraObservation } from "./fusion";
+import { revokedAvatars } from "./recognition";
 import type { TrackedPerson } from "./types";
 
 const person = (id: string, x: number, z: number, uncertaintyMeters?: number): TrackedPerson => ({ id, position: { x, y: 0, z }, confidence: 0.6, positionMethod: uncertaintyMeters ? "estimated" : "floor", uncertaintyMeters });
@@ -81,6 +82,21 @@ describe("recognised people", () => {
     expect(fused.label).toContain("Recognized");
     // The camera that saw the face loses the person; the other one still shows them as Anna.
     expect(fusion.update([camera("west", west, [person("3", 0.15, 0, 0.6)])], 1125)[0].avatarId).toBe("anna");
+    // ...but not for longer than the face camera's report: once it is gone for good the name goes too.
+    expect(fusion.update([camera("west", west, [person("3", 0.15, 0, 0.6)])], 1900)[0].avatarId).toBeUndefined();
+  });
+  it("drops the name at the next update when the recognising track stops reporting it", () => {
+    const fusion = new PeopleFusion();
+    expect(fusion.update([camera("south", south, [{ ...person("1", 0, 0), avatarId: "anna" }])], 1000)[0].avatarId).toBe("anna");
+    const [later] = fusion.update([camera("south", south, [person("1", 0.02, 0)])], 1300);
+    expect(later.avatarId).toBeUndefined();
+    expect(later.label).not.toContain("Recognized");
+  });
+  it("drops a revoked avatar at the next update even while a track still reports it", () => {
+    const fusion = new PeopleFusion(), seen = { ...person("1", 0, 0), avatarId: "bert" };
+    expect(fusion.update([camera("south", south, [seen])], 1000)[0].avatarId).toBe("bert");
+    revokedAvatars.add("bert");
+    try { expect(fusion.update([camera("south", south, [seen])], 1300)[0].avatarId).toBeUndefined(); } finally { revokedAvatars.delete("bert"); }
   });
   it("leaves other people anonymous", () => {
     const people = new PeopleFusion().update([camera("south", south, [{ ...person("1", -1.5, 0), avatarId: "anna" }, person("2", 1.5, 1)])], 1000);

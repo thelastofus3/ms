@@ -132,7 +132,7 @@ public class TrackingController {
             if(!db.queryForList("SELECT id FROM room_camera_alignments WHERE job_id=? AND camera_id=? AND state IN ('QUEUED','RUNNING')",job,id).isEmpty())
                 throw conflict("This camera is being located. Wait for it to finish, or cancel it, before deleting the camera.");
             // A finished alignment that was never applied must not turn into a new camera once its camera is gone.
-            db.update("UPDATE room_camera_alignments SET state='FAILED',stage='expired',error='The camera was deleted.' WHERE job_id=? AND camera_id=? AND state='READY'",job,id);
+            db.update("UPDATE room_camera_alignments SET state='FAILED',stage='expired',error='The camera was deleted.',error_code='CALIBRATION_CHANGED' WHERE job_id=? AND camera_id=? AND state='READY'",job,id);
             db.update("UPDATE room_camera_alignments SET camera_id=NULL,camera_revision=NULL WHERE job_id=? AND camera_id=?",job,id);
             db.update("UPDATE room_camera_alignments SET applied_camera_id=NULL WHERE job_id=? AND applied_camera_id=?",job,id);
             db.update("DELETE FROM room_tracking_cameras WHERE id=? AND job_id=?",id,job);

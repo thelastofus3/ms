@@ -106,7 +106,13 @@ def read_results(path):
             a = json.loads(text)
             for k in ("query_id", "method", "accepted"):
                 if k not in a: raise ValueError(f"results line {line}: {k} is required")
-            if a.get("cache", "warm") not in CACHES: raise ValueError(f"results line {line}: cache must be warm or cold")
+            if a.get("cache") not in CACHES: raise ValueError(f"results line {line}: cache must be warm or cold")
+            if a["accepted"] and a.get("T_world_from_camera") is not None:
+                try: t = np.asarray(a["T_world_from_camera"], float).reshape(4, 4)
+                except (TypeError, ValueError): raise ValueError(f"results line {line}: T_world_from_camera must be a 4x4 matrix") from None
+                r = t[:3, :3]
+                if not np.all(np.isfinite(t)) or np.abs(r.T @ r - np.eye(3)).max() > 1e-3 or np.linalg.det(r) <= 0:
+                    raise ValueError(f"results line {line}: accepted rotation is not a finite rotation (orthonormal, det +1)")
             attempts.append(a)
     return attempts
 
@@ -129,7 +135,7 @@ def score(truth, attempts, success_pos_m=DEFAULT_SUCCESS_POS_M, success_rot_deg=
             e_pos, e_rot = position_error(center, gt["center"]), rotation_error_deg(gt["rotation"], rotation)
         room = gt["scene"] == "room"
         rows.append({**{k: gt[k] for k in ("query_id", "camera_id", "scene", "split", "pose_id", "repetition", "lighting", "occlusion", "persons", "gt_sigma_pos_m", "gt_sigma_rot_deg")},
-                     "method": a["method"], "run": a.get("run", 0), "cache": a.get("cache", "warm"), "accepted": accepted, "error_code": a.get("error_code") or "",
+                     "method": a["method"], "run": a.get("run", 0), "cache": a["cache"], "accepted": accepted, "error_code": a.get("error_code") or "",
                      "e_pos_m": e_pos, "e_rot_deg": e_rot, "success": bool(room and accepted and e_pos <= success_pos_m and e_rot <= success_rot_deg) if room else None,
                      "false_accept": accepted if not room else None, "inliers": a.get("inliers"), "inlier_ratio": a.get("inlier_ratio"), "rmse_px": a.get("rmse_px"),
                      "latency_ms": a.get("latency_ms"), "timings": a.get("timings") or {}})
@@ -143,7 +149,7 @@ def aggregate(rows):
     poses = {}
     for r in room: poses.setdefault((r["camera_id"], r["pose_id"]), []).append(r["success"])
     e_pos, e_rot = stats(r["e_pos_m"] for r in accepted), stats(r["e_rot_deg"] for r in accepted)
-    latency = stats(r["latency_ms"] for r in rows if r["accepted"])
+    latency = stats(r["latency_ms"] for r in accepted)  # known-scene results only: an accepted negative is a false accept, not a result
     return {"attempts": len(room), "poses": len(poses), "accepted": len(accepted), "successes": sum(r["success"] for r in room),
             "success_rate": sum(r["success"] for r in room) / len(room) if room else None,
             "success_rate_per_pose": float(np.mean([np.mean(s) for s in poses.values()])) if poses else None,
@@ -153,7 +159,7 @@ def aggregate(rows):
 
 
 def summarize_rows(rows, criterion):
-    """Headline per method, warm/cold latency (successful results only: request to valid result) and per-stage medians."""
+    """Headline per method, warm/cold latency (accepted known-scene results only: request to valid result) and per-stage medians."""
     methods = {}
     for method in sorted({r["method"] for r in rows}):
         mine = [r for r in rows if r["method"] == method]
@@ -162,7 +168,7 @@ def summarize_rows(rows, criterion):
         for r in mine:
             if not r["accepted"]: failures[r["error_code"] or "UNKNOWN"] = failures.get(r["error_code"] or "UNKNOWN", 0) + 1
         methods[method] = {**aggregate(mine), "failures": failures,
-                           "latency_ms": {c: stats(r["latency_ms"] for r in mine if r["cache"] == c and r["accepted"]) for c in CACHES},
+                           "latency_ms": {c: stats(r["latency_ms"] for r in mine if r["cache"] == c and r["accepted"] and r["scene"] == "room") for c in CACHES},
                            "latency_all_attempts_ms": {c: stats(r["latency_ms"] for r in mine if r["cache"] == c) for c in CACHES},
                            "stage_median_ms": {s: stats(r["timings"].get(s) for r in mine)["median"] for s in stages}}
     truth_sigma = {k: stats(r[k] for r in rows if r["scene"] == "room") for k in ("gt_sigma_pos_m", "gt_sigma_rot_deg")}

@@ -2,9 +2,12 @@ package room;
 
 import com.fasterxml.jackson.databind.*;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.*;
 
 /** Read-only export of a saved camera's pose in the LHC Digital Twin contract v1 format (see {@link LocalizationExport}). */
@@ -19,17 +22,26 @@ public class LocalizationExportController {
 
     @GetMapping
     public Map<String,Object> export(@PathVariable UUID job,@PathVariable UUID id,HttpServletRequest request) {
-        var scene=tracking.scene(job,(String)request.getAttribute("roomOwner"),null,false);var camera=tracking.camera(job,id,false);
+        TrackingController.Scene scene;
+        // The owner check comes first (404); a newest room version that is not ready yet only means this camera's pose is stale.
+        try { scene=tracking.scene(job,(String)request.getAttribute("roomOwner"),null,false); }
+        catch(ResponseStatusException e) { if(e.getStatusCode()!=HttpStatus.CONFLICT)throw e;scene=null; }
+        var camera=tracking.camera(job,id,false);
         JsonNode geometry;
         try { geometry=camera.get("geometry")==null ? null:json.readTree(camera.get("geometry").toString()); }
         catch(java.io.IOException e) { throw new IllegalStateException("Invalid saved camera geometry",e); }
         var updated=(Timestamp)camera.get("updated_at");
-        // The automatic alignment that produced this pose was applied in the same transaction that wrote the camera row (same now()).
-        String frame=geometry!=null && geometry.path("frameId").isTextual() ? geometry.path("frameId").asText():null;
-        if(frame==null && geometry!=null && "sfm".equals(geometry.path("source").asText()))
-            frame=db.queryForList("SELECT id FROM room_camera_alignments WHERE job_id=? AND applied_camera_id=? AND state='APPLIED' AND updated_at=? ORDER BY created_at DESC LIMIT 1",job,id,updated)
-                    .stream().findFirst().map(row -> "alignment:"+row.get("id")).orElse(null);
-        return LocalizationExport.result("local:"+job,"local:"+id,job,((Number)camera.get("scene_version")).intValue(),scene.version(),
-                camera.get("image_width")+"x"+camera.get("image_height"),(UUID)camera.get("revision"),geometry,scene.navigation().floorY(),frame,updated.toInstant());
+        // The frame the newest applied automatic alignment of this camera was solved from; older rows have none recorded.
+        String frame=null;
+        if(geometry!=null && "sfm".equals(geometry.path("source").asText()))
+            frame=db.queryForList("SELECT frame_id FROM room_camera_alignments WHERE job_id=? AND applied_camera_id=? AND state='APPLIED' ORDER BY updated_at DESC LIMIT 1",job,id)
+                    .stream().findFirst().map(row -> (String)row.get("frame_id")).orElse(null);
+        if(frame==null && geometry!=null && geometry.path("frameId").isTextual())frame=geometry.path("frameId").asText();
+        Instant localized=updated.toInstant();
+        if(geometry!=null && geometry.path("localizedAt").isTextual())
+            try { localized=Instant.parse(geometry.path("localizedAt").asText()); } catch(java.time.format.DateTimeParseException ignored) { /* Keep the row time. */ }
+        int cameraVersion=((Number)camera.get("scene_version")).intValue();
+        return LocalizationExport.result("local:"+job,"local:"+id,job,cameraVersion,scene==null ? -1:scene.version(),
+                camera.get("image_width")+"x"+camera.get("image_height"),(UUID)camera.get("revision"),geometry,scene==null ? 0:scene.navigation().floorY(),frame,localized);
     }
 }

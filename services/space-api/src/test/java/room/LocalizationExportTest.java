@@ -89,18 +89,20 @@ class LocalizationExportTest {
     // Controller: ownership, statuses, contract fields.
     final JdbcTemplate db=mock(JdbcTemplate.class);
     final ObjectStorage storage=mock(ObjectStorage.class);
-    final UUID job=UUID.randomUUID(),camera=UUID.randomUUID(),revision=UUID.randomUUID(),alignment=UUID.randomUUID();
+    final UUID job=UUID.randomUUID(),camera=UUID.randomUUID(),revision=UUID.randomUUID();
     final String owner=UUID.randomUUID().toString();
     final Timestamp updated=Timestamp.from(Instant.parse("2026-12-06T16:00:01Z"));
 
-    LocalizationExportController controller(int latest,int cameraVersion,String geometry) {
+    LocalizationExportController controller(int latest,int cameraVersion,String geometry) { return controller(latest,cameraVersion,geometry,true,"frame-17"); }
+    LocalizationExportController controller(int latest,int cameraVersion,String geometry,boolean ready,String alignmentFrame) {
         when(db.queryForList(contains("FROM room_jobs"),eq(job),eq(owner))).thenReturn(List.of(Map.of("state","READY")));
-        when(db.queryForList(contains("FROM room_versions"),eq(job))).thenReturn(List.of(Map.of("version",latest,"ready",true,"manifest_key","m/"+latest)));
+        when(db.queryForList(contains("FROM room_versions"),eq(job))).thenReturn(List.of(Map.of("version",latest,"ready",ready,"manifest_key","m/"+latest)));
         when(storage.read("m/"+latest)).thenReturn("{\"ready\":true,\"navigation\":{\"floorY\":0.3,\"boundary\":[[-2,-2],[2,-2],[2,2]]}}");
         var row=new HashMap<String,Object>(Map.of("id",camera,"scene_version",cameraVersion,"revision",revision,"image_width",1280,"image_height",720,"updated_at",updated));
         row.put("geometry",geometry);
         when(db.queryForList(contains("FROM room_tracking_cameras"),eq(camera),eq(job))).thenReturn(List.of(row));
-        when(db.queryForList(contains("FROM room_camera_alignments"),eq(job),eq(camera),eq(updated))).thenReturn(List.of(Map.of("id",alignment)));
+        var aligned=new HashMap<String,Object>();aligned.put("frame_id",alignmentFrame);
+        when(db.queryForList(contains("SELECT frame_id FROM room_camera_alignments"),eq(job),eq(camera))).thenReturn(List.of(aligned));
         return new LocalizationExportController(db,JSON,new TrackingController(db,storage,JSON,mock(PlatformTransactionManager.class)));
     }
     MockHttpServletRequest request(String account) { var r=new MockHttpServletRequest();r.setAttribute("roomOwner",account);return r; }
@@ -115,7 +117,7 @@ class LocalizationExportTest {
         assertMatrix(new double[][]{{0,0,1,2},{-1,0,0,1},{0,-1,0,1.5},{0,0,0,1}},(double[][])out.get("T_world_from_camera"),1e-12);
         var quality=(Map<?,?>)out.get("quality");
         assertEquals(47,quality.get("inliers"));assertEquals(1.8,quality.get("reprojection_rmse_px"));assertTrue(quality.containsKey("inlier_ratio"));assertNull(quality.get("inlier_ratio"));
-        assertEquals("alignment:"+alignment,out.get("frame_id"));assertEquals("2026-12-06T16:00:01Z",out.get("localized_at"));
+        assertEquals("frame-17",out.get("frame_id"));assertEquals("2026-12-06T16:00:01Z",out.get("localized_at"));
         assertFalse(out.containsKey("limitations"));
         assertDoesNotThrow(() -> JSON.writeValueAsString(out));
     }
@@ -131,6 +133,20 @@ class LocalizationExportTest {
         assertEquals("stale",stale.get("status"));assertNull(stale.get("T_world_from_camera"));assertEquals(job+":v3",stale.get("scene_revision"));
         var none=controller(3,3,null).export(job,camera,request(owner));
         assertEquals("unlocalized",none.get("status"));assertNull(none.get("T_world_from_camera"));assertNull(none.get("method"));
+    }
+    @Test void frameIdComesFromTheNewestAppliedAlignmentElseTheGeometryAndLocalizedAtFromTheGeometry() {
+        var withFrame=SFM.replace("\"source\"","\"frameId\":\"geometry-frame\",\"localizedAt\":\"2026-12-06T15:59:58.250Z\",\"source\"");
+        var out=controller(3,3,withFrame).export(job,camera,request(owner));
+        assertEquals("frame-17",out.get("frame_id"));assertEquals("2026-12-06T15:59:58.250Z",out.get("localized_at"));
+        verify(db).queryForList(argThat((String sql) -> sql.contains("SELECT frame_id FROM room_camera_alignments") && sql.contains("state='APPLIED'") && sql.contains("ORDER BY updated_at DESC LIMIT 1") && !sql.contains("updated_at=?")),eq(job),eq(camera));
+        assertEquals("geometry-frame",controller(3,3,withFrame,true,null).export(job,camera,request(owner)).get("frame_id"));
+        assertNull(controller(3,3,SFM,true,null).export(job,camera,request(owner)).get("frame_id"));
+    }
+    @Test void aNewerRoomVersionThatIsNotReadyYetMakesThePoseStaleInsteadOfAConflict() {
+        var out=controller(4,3,SFM,false,"frame-17").export(job,camera,request(owner));
+        assertEquals("stale",out.get("status"));assertNull(out.get("T_world_from_camera"));assertEquals(job+":v3",out.get("scene_revision"));
+        var other=assertThrows(ResponseStatusException.class,() -> controller(4,3,SFM,false,null).export(job,camera,request(UUID.randomUUID().toString())));
+        assertEquals(HttpStatus.NOT_FOUND,other.getStatusCode());
     }
     @Test void anotherOwnersCameraIsNotFound() {
         var controller=controller(3,3,SFM);

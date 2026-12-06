@@ -96,8 +96,9 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(a["rmse_px_median"], 2.0)
         self.assertEqual((a["negatives"], a["false_accepts"]), (2, 1))
         self.assertEqual(a["failures"], {"NO_MATCH": 1, "SCENE_MISMATCH": 1})
-        warm = a["latency_ms"]["warm"]  # q2, n1 (accepted only)
-        self.assertEqual((warm["n"], warm["median"]), (2, 2500.0)); self.assertAlmostEqual(warm["p95"], 2950.0, places=6)
+        warm = a["latency_ms"]["warm"]  # q2 only: accepted known-scene results (n1 is an accepted negative, a false accept)
+        self.assertEqual(warm, {"n": 1, "median": 2000.0, "p95": 2000.0})
+        self.assertEqual((a["latency_median_ms"], a["latency_p95_ms"]), (3000.0, 3900.0))  # q1 4000, q2 2000
         self.assertEqual(a["latency_ms"]["cold"], {"n": 1, "median": 4000.0, "p95": 4000.0})
         self.assertEqual(a["latency_all_attempts_ms"]["warm"]["n"], 4)
         self.assertEqual(a["stage_median_ms"], {"extract_features": 700.0, "match_room": 1500.0})
@@ -137,10 +138,26 @@ class SummaryTests(unittest.TestCase):
         for name, columns in (("per_attempt.csv", PER_ATTEMPT_COLUMNS), ("by_group.csv", BY_GROUP_COLUMNS)):
             self.assertEqual(tuple(next(csv.reader((out / name).read_text(encoding="utf-8").splitlines()))), columns)
 
+    def test_results_need_a_cache_state_and_a_real_rotation(self):
+        good = {"query_id": "q1", "method": "m", "cache": "warm", "accepted": True, "T_world_from_camera": [[1, 0, 0, 1], [0, 1, 0, 2], [0, 0, 1, 1.5], [0, 0, 0, 1]]}
+        with tempfile.TemporaryDirectory() as folder:
+            results = Path(folder) / "r.jsonl"
+            for change, message in (({"cache": None}, "line 2: cache must be warm or cold"), ({"cache": "hot"}, "line 2: cache"),
+                                    ({"T_world_from_camera": [[2, 0, 0, 1], [0, 1, 0, 2], [0, 0, 1, 1.5], [0, 0, 0, 1]]}, "line 2: accepted rotation"),
+                                    ({"T_world_from_camera": [[-1, 0, 0, 1], [0, 1, 0, 2], [0, 0, 1, 1.5], [0, 0, 0, 1]]}, "line 2: accepted rotation"),
+                                    ({"T_world_from_camera": [[float("nan"), 0, 0, 1], [0, 1, 0, 2], [0, 0, 1, 1.5], [0, 0, 0, 1]]}, "line 2: accepted rotation"),
+                                    ({"T_world_from_camera": [1, 2, 3]}, "line 2: T_world_from_camera must be a 4x4")):
+                bad = {k: v for k, v in {**good, **change}.items() if v is not None}
+                results.write_text(json.dumps(good) + "\n" + json.dumps(bad) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message): summarize(FIXTURES / "ground_truth.example.csv", results, folder)
+            # A rejected attempt may carry anything (or nothing) as a pose.
+            results.write_text(json.dumps({**good, "accepted": False, "T_world_from_camera": [[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}) + "\n", encoding="utf-8")
+            summarize(FIXTURES / "ground_truth.example.csv", results, folder)
+
     def test_unknown_query_fails_loudly(self):
         with tempfile.TemporaryDirectory() as folder:
             results = Path(folder) / "r.jsonl"
-            results.write_text(json.dumps({"query_id": "zz", "method": "sift_pnp", "accepted": False}) + "\n", encoding="utf-8")
+            results.write_text(json.dumps({"query_id": "zz", "method": "sift_pnp", "cache": "warm", "accepted": False}) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "unknown query_id zz"): summarize(FIXTURES / "ground_truth.example.csv", results, folder)
 
 
