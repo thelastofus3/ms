@@ -10,7 +10,18 @@ export type CameraGeometry = {
   intrinsics: { fx: number; fy: number; cx: number; cy: number; k1: number; k2: number };
   /** "sfm": located against the reconstruction's photos; "floor-points": worked out from manually matched floor points. */
   source: "sfm" | "floor-points"; inliers: number; reprojectionErrorPx: number;
+  /** Absent on cameras located before the localizer reported them. */
+  method?: LocalizationMethod; inlierRatio?: number; intrinsicsSource?: IntrinsicsSource; localizedAt?: string;
 };
+export type LocalizationMethod = "sift_pnp" | "aliked_lightglue_pnp" | "apriltag_pnp" | "floor_points_homography";
+/** "self_fitted": focal length and distortion estimated from the one localization frame (uncertain). */
+export type IntrinsicsSource = "self_fitted" | "supplied" | "floor_points";
+export type AlignmentErrorCode = "NO_MATCH" | "INSUFFICIENT_INLIERS" | "AMBIGUOUS_POSE" | "INTRINSICS_MISSING" | "SCENE_MISMATCH" | "CAMERA_MOVING" | "FRAME_STALE" | "WORKER_TIMEOUT"
+  | "MAP_UNAVAILABLE" | "INVALID_FRAME" | "CALIBRATION_CHANGED" | "CANCELLED" | "WORKER_ERROR";
+export type AlignmentStatus = "queued" | "loading_map" | "extracting" | "matching" | "estimating_pose" | "validating" | "localized" | "applied" | "failed" | "timeout" | "cancelled";
+/** Localizer numbers for a result, or for the best rejected hypothesis of a failure. `overlay` rows are [u, v, uProjected, vProjected], normalised 0-1. */
+export type AlignmentDiagnostics = { method?: LocalizationMethod; inliers?: number; matches?: number; inlierRatio?: number; reprojectionRmsePx?: number;
+  coverage?: { spanX?: number; spanY?: number; cells?: number }; referencesChecked?: number; intrinsicsSource?: IntrinsicsSource; overlay?: number[][] };
 export type CameraCalibration = {
   id: string; name: string; sceneVersion: number; revision: string;
   imageWidth: number; imageHeight: number; points: Correspondence[];

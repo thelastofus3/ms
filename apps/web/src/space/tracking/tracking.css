@@ -103,3 +103,18 @@
 .camera-deck > .camera-deck-add, .camera-deck > .camera-deck-remove { display:block; padding:12px 16px; border-style:dashed; color:var(--muted); }
 .camera-deck > .camera-deck-remove { margin-left:auto; border-style:solid; }
 .camera-deck > p { flex:1 1 100%; margin:2px 6px 4px; color:var(--muted); font-size:13px !important; line-height:1.5; }
+.room-camera-match-overlay { z-index:1; }
+.room-camera-match-overlay[hidden] { display:none; }
+.room-alignment-detail { display:block; margin-top:6px; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+.room-alignment-diagnostics { margin-top:18px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; font-size:13px; }
+.room-alignment-diagnostics summary { cursor:pointer; font-size:14px; font-weight:600; }
+.room-alignment-diagnostics h4 { margin:14px 0 6px; font-size:13px; font-weight:650; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+.room-alignment-diagnostics dl { display:grid; grid-template-columns:minmax(120px,max-content) minmax(0,1fr); gap:4px 14px; margin:0; }
+.room-alignment-diagnostics dt { color:var(--muted); }
+.room-alignment-diagnostics dd { margin:0; overflow-wrap:anywhere; }
+.room-alignment-diagnostics dd ul { margin:0; padding-left:18px; }
+.room-alignment-diagnostics dd small { display:block; color:var(--muted); }
+.room-alignment-diagnostics code { font-size:12px; }
+.room-alignment-diagnostics .room-link-button { margin-top:12px; font-size:13px; }
+.room-alignment-overlay-toggle { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:14px 0 0; font-size:13px; }
+.room-alignment-overlay-toggle small { flex-basis:100%; color:var(--muted); }

@@ -14,6 +14,8 @@ import { SharedPeople } from "./fusion";
 import { faceEngine } from "./faces";
 import { FaceIdentifier, MIN_FACE_PIXELS } from "./identity";
 import { gallery, headCrop, useFaceGallery, useRecognitionEnabled } from "./recognition";
+import { ALIGNMENT_STEPS as alignmentSteps, clientDeadline, errorText, failureText, overlayMarks, stageLabel as alignmentStageLabel } from "./alignmentStatus";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { bodyInRoom } from "../../gaussian/retarget";
 import { PeopleAvatarPicker } from "../PeopleAvatarPicker";
 import type { CameraCalibration, CameraCaptureControl, Correspondence, DetectorHealth, ImageDetection, ImagePoint, LiveCameraState, PoseLandmark, TrackedPerson } from "./types";
@@ -27,11 +29,8 @@ type AlignmentOperation = { jobId: string; generation: number; captureGeneration
 const bindingKey = (jobId: string, cameraId: string) => `room-camera-source-v1:${jobId}:${cameraId}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const ignoredAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
-const alignmentStageLabel = (stage: string) => {
-  const labels: Record<string, string> = { queued: "Waiting for the camera localizer", load_room_map: "Loading room reference data", extract_features: "Finding camera background details", match_room: "Matching camera view to room", estimate_pose: "Calculating camera position", validate_pose: "Checking alignment", complete: "Camera located", ready: "Camera located", applied: "Camera location saved", cancelled: "Alignment stopped", expired: "Alignment expired; locate the camera again", failed: "Camera alignment could not complete" };
-  return labels[stage.toLowerCase()] || stage.replace(/_/g, " ").replace(/^./, letter => letter.toUpperCase());
-};
-const alignmentSteps = ["load_room_map", "extract_features", "match_room", "estimate_pose", "validate_pose", "complete"];
+/** A failure the localizer (or the client deadline) reported with a contract code; the alignment keeps the service's own text as detail. */
+class AlignmentFailure extends Error { constructor(readonly code: string | null, text: string) { super(text); } }
 const duration = (seconds: number) => `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
 const waitForAlignment = (milliseconds: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
   if (signal.aborted) { reject(new DOMException("Alignment stopped", "AbortError")); return; }
@@ -74,6 +73,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const [feetVisible, setFeetVisible] = useState(false);
   const [alignment, setAlignment] = useState<trackingApi.CameraAlignment | null>(null), [alignmentBusy, setAlignmentBusy] = useState(false);
   const [positionMessage, setPositionMessage] = useState("");
+  const matchCanvas = useRef<HTMLCanvasElement>(null), [matchOverlay, setMatchOverlay] = useState(false);
   const [progressClock, setProgressClock] = useState(Date.now());
   useEffect(() => {
     if (!alignmentBusy && !cameraRunning) return;
@@ -122,6 +122,21 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     : !tracking ? "The camera is matched. Press Display humans in 3D to see their positions in the room on the right." : "Human markers now move in the room on the right and in the separate viewer.";
   const guidedStep = !cameraRunning ? 1 : frozen || !calibrationUsable ? 2 : 3;
 
+  // Localizer inliers over the live video: observed point (green dot) and the room point reprojected by the found pose (red cross).
+  const overlayRows = alignment?.diagnostics?.overlay, hasOverlay = overlayMarks(overlayRows, 1, 1).length > 0;
+  useEffect(() => {
+    const canvas = matchCanvas.current; if (!canvas) return;
+    const width = size?.width ?? 1, height = size?.height ?? 1;
+    canvas.width = width; canvas.height = height;
+    const context = canvas.getContext("2d"); if (!context || !matchOverlay || frozen) return;
+    const radius = Math.max(3, width / 320), arm = radius * 1.4;
+    context.lineWidth = Math.max(1.5, width / 800);
+    for (const mark of overlayMarks(overlayRows, width, height)) {
+      context.strokeStyle = "#ffd37a"; context.beginPath(); context.moveTo(mark.x, mark.y); context.lineTo(mark.projectedX, mark.projectedY); context.stroke();
+      context.fillStyle = "#3ddc84"; context.beginPath(); context.arc(mark.x, mark.y, radius, 0, Math.PI * 2); context.fill();
+      context.strokeStyle = "#ff4d4d"; context.beginPath(); context.moveTo(mark.projectedX - arm, mark.projectedY - arm); context.lineTo(mark.projectedX + arm, mark.projectedY + arm); context.moveTo(mark.projectedX + arm, mark.projectedY - arm); context.lineTo(mark.projectedX - arm, mark.projectedY + arm); context.stroke();
+    }
+  }, [matchOverlay, overlayRows, size?.width, size?.height, frozen]);
   const changePoints = (value: Correspondence[]) => { pointsRef.current = value; setPoints(value); };
   const clearPending = () => { pendingImage.current = null; setPending(null); };
   const clearOverlay = () => { const canvas = overlay.current; canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height); };
@@ -146,7 +161,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     operation?.abort.abort();
     if (mounted.current) {
       setAlignmentBusy(false);
-      if (operation) { setPositionMessage(""); setAlignment(current => current ? { ...current, state: "CANCELLED", stage: "Cancelled", error: null } : null); }
+      if (operation) { setPositionMessage(""); setAlignment(current => current ? { ...current, state: "CANCELLED", status: "cancelled", stage: "Cancelled", error: null } : null); }
       if (notice) setStatus("Automatic camera alignment stopped. Its result will not start live positions; the temporary frame is removed by the service.");
     }
   };
@@ -359,19 +374,20 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     const requireCurrent = () => { if (!current()) throw new DOMException("Camera source or room changed", "AbortError"); };
     let applied = false;
     try {
-      let result = await trackingApi.locateCamera(jobId, { name: name.trim(), cameraId: operation.cameraId, sceneVersion: operation.sceneVersion, imageWidth: width, imageHeight: height, imageDataUrl }, operation.abort.signal);
+      const sentAt = Date.now();
+      let result = await trackingApi.locateCamera(jobId, { name: name.trim(), cameraId: operation.cameraId, sceneVersion: operation.sceneVersion, imageWidth: width, imageHeight: height, imageDataUrl, frameId: `browser:${operation.captureGeneration}:${sentAt}` }, operation.abort.signal);
       operation.id = result.id;
       operation.terminal = ["FAILED", "CANCELLED", "APPLIED"].includes(result.state);
       requireCurrent(); setAlignment(result); setPositionMessage(`Automatically locating camera: ${alignmentStageLabel(result.stage || result.state)}.`);
-      const deadline = Date.now() + 10 * 60 * 1000;
       while (result.state === "QUEUED" || result.state === "RUNNING") {
-        if (Date.now() >= deadline) throw Error("Camera alignment timed out. Keep more static room background visible and try again.");
+        // The server's deadline (plus a grace period) decides; 10 minutes when an older service reports none.
+        if (Date.now() >= clientDeadline(result, sentAt)) { const text = errorText("WORKER_TIMEOUT"); throw new AlignmentFailure("WORKER_TIMEOUT", `${text.title}. ${text.action}`); }
         await waitForAlignment(1200, operation.abort.signal); requireCurrent();
         result = await trackingApi.alignment(jobId, result.id, operation.abort.signal);
         operation.terminal = ["FAILED", "CANCELLED", "APPLIED"].includes(result.state);
         requireCurrent(); setAlignment(result); setPositionMessage(`Automatically locating camera: ${alignmentStageLabel(result.stage || result.state)}.`);
       }
-      if (result.state !== "READY" && result.state !== "APPLIED") throw Error(result.error || (result.state === "CANCELLED" ? "Camera alignment was cancelled." : "The camera could not be located. Show more background from the reconstructed room, or use manual camera calibration."));
+      if (result.state !== "READY" && result.state !== "APPLIED") throw new AlignmentFailure(result.errorCode ?? null, failureText(result));
       requireCurrent(); setAlignment({ ...result, stage: "Saving camera pose" });
       const camera = await trackingApi.applyAlignment(jobId, result.id, operation.abort.signal);
       requireCurrent();
@@ -382,14 +398,17 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
       setSaved(values => [...values.filter(value => value.id !== camera.id), camera]); setSelectedId(camera.id); setName(camera.name); changePoints(camera.points);
       calibrationMode.current = false; clearPending(); setFrozen(null); renderer.current?.setTool("review"); setInvalidCalibration(false); setFixedConfirmed(true);
       autoPublish.current = { id: camera.id, revision: camera.revision };
-      setAlignment({ ...result, state: "APPLIED", stage: "Camera located", error: null });
+      setAlignment({ ...result, state: "APPLIED", status: "applied", stage: "Camera located", error: null });
       setStatus(`Camera located from ${camera.geometry.inliers} background matches (${camera.geometry.reprojectionErrorPx.toFixed(1)} px reprojection error). Live human positions start automatically; body-depth estimates are labelled separately.`);
     } catch (e) {
       if (!applied) cancelAlignment(operation);
       if (alignmentOperation.current === operation && mounted.current) {
         autoPublish.current = null;
         const detail = ignoredAbort(e) ? "The camera source or room changed. Locate the current camera again; the old result was discarded." : message(e);
-        setAlignment(value => value ? { ...value, state: ignoredAbort(e) ? "CANCELLED" : "FAILED", error: detail } : null); setError(detail);
+        // A coded failure keeps the service's free text as detail; the client deadline marks the request as timed out.
+        if (e instanceof AlignmentFailure) setAlignment(value => value ? value.state === "QUEUED" || value.state === "RUNNING" ? { ...value, state: "FAILED", errorCode: e.code, status: e.code === "WORKER_TIMEOUT" ? "timeout" : "failed" } : value : null);
+        else setAlignment(value => value ? { ...value, state: ignoredAbort(e) ? "CANCELLED" : "FAILED", status: ignoredAbort(e) ? "cancelled" : "failed", error: detail } : null);
+        setError(detail);
       }
     } finally {
       if (alignmentOperation.current === operation) { alignmentOperation.current = null; if (mounted.current) setAlignmentBusy(false); }
@@ -551,6 +570,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
           <video ref={video} autoPlay playsInline muted className={frozen ? "room-camera-hidden" : ""} aria-label="Live camera, unmirrored" />
           {frozen && <img src={frozen} alt="Frozen calibration frame; click a floor reference point" draggable={false} />}
           <canvas ref={overlay} className="room-camera-overlay" aria-hidden="true" />
+          <canvas ref={matchCanvas} className="room-camera-overlay room-camera-match-overlay" hidden={!matchOverlay || !hasOverlay || !!frozen} aria-hidden="true" />
           {!cameraRunning && <p className="room-camera-placeholder">Start the camera to see its image. Camera permission is requested only when you press Start.</p>}
           {frozen && <div className="room-camera-points" aria-hidden="true">{points.map((pair, i) => <span key={i} style={{ left: `${pair.image.x * 100}%`, top: `${pair.image.y * 100}%` }}>{i + 1}</span>)}{pending && <span className="pending" style={{ left: `${pending.x * 100}%`, top: `${pending.y * 100}%` }}>{points.length + 1}</span>}</div>}
         </div>
@@ -559,10 +579,11 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
         {scene?.sourceType !== "gaussian-ply" && <div className="room-camera-auto-alignment"><div className="room-camera-step-action"><div><h3>Automatically locate camera</h3><p>Keep the camera fixed and show static background from this reconstructed room. Once located, human positions start automatically.</p></div><button className="primary" disabled={!cameraRunning || !!frozen || !scene || !name.trim() || alignmentBusy || saveBusy || starting} onClick={() => void locateCamera()}>{alignmentBusy ? "Locating camera..." : savedCamera?.geometry ? "Locate camera again" : "Automatically locate camera"}</button></div>
           <p className="room-alignment-privacy">Pressing this button sends one resized camera JPEG to the local room service for alignment. That temporary frame is deleted after processing or expiry. Continuous video frames are not uploaded.</p>
           {alignmentBusy && <div className="room-alignment-progress" role="status"><progress aria-label="Current camera alignment step" max={100} value={alignmentPercent} /><div><strong>{alignment?.state === "QUEUED" ? "Waiting for the camera localizer" : alignmentStep >= 0 ? `Step ${alignmentStep + 1} of ${alignmentSteps.length} · ${alignmentStageLabel(alignment?.stage || "")}` : "Locating camera in the room"}</strong><span>{alignment ? `${duration(alignmentElapsed)} elapsed${measuredProgress?.startedAt ? ` · ${duration(stageElapsed)} in this step` : ""}` : "Sending one camera frame"}</span>{measuredProgress?.total && measuredProgress.completed !== undefined ? <span>{measuredProgress.completed.toLocaleString("en-US")} / {measuredProgress.total.toLocaleString("en-US")} {measuredProgress.unit}{alignmentPercent !== undefined ? ` · ${alignmentPercent.toFixed(0)}% of this step` : ""}</span> : <span>{measuredProgress?.activity || "Processing this step; its percentage is not available."}</span>}{alignment && alignmentElapsed > 20 && <span>Keep the camera fixed. You can stay on this page while background matching runs.</span>}</div><button onClick={() => stopAlignment(true)}>Stop alignment</button><ol className="room-alignment-steps" aria-label="Camera alignment steps">{alignmentSteps.map((step, index) => <li key={step} data-state={index < alignmentStep ? "done" : index === alignmentStep ? "current" : "waiting"}>{index < alignmentStep ? "✓ " : ""}{alignmentStageLabel(step)}</li>)}</ol></div>}
-          {alignment && !alignmentBusy && <p className={alignment.state === "APPLIED" ? "room-success" : alignment.state === "FAILED" ? "room-notice" : "room-help"} role="status">{alignment.state === "APPLIED" ? "Camera located. Automatic room positioning is available." : alignment.state === "CANCELLED" ? "Camera alignment stopped. No result will start tracking." : alignment.error || alignmentStageLabel(alignment.stage)}</p>}
+          {alignment && !alignmentBusy && <p className={alignment.state === "APPLIED" ? "room-success" : alignment.state === "FAILED" ? "room-notice" : "room-help"} role="status">{alignment.state === "APPLIED" ? "Camera located. Automatic room positioning is available." : alignment.state === "CANCELLED" ? "Camera alignment stopped. No result will start tracking." : alignment.state === "FAILED" ? <>{failureText(alignment)}{alignment.errorCode && alignment.error && <small className="room-alignment-detail">Detail: {alignment.error}</small>}</> : alignmentStageLabel(alignment.stage)}</p>}
           {alignment?.state === "FAILED" && !alignmentBusy && <p className="room-help">Leave the camera fixed, step out of its view, and retry with the room background unobstructed. Show textured furniture or wall details present in the original capture; changing screen contents and people cannot anchor the camera. After alignment, return to the view. Keep feet visible for floor-based positions; hidden feet require a usable body-depth estimate.</p>}
           {!cameraRunning && <p className="room-help">Start the camera to locate it in the room.</p>}{frozen && <p className="room-help">Finish manual calibration or return to automatic alignment below.</p>}
         </div>}
+        <DiagnosticsPanel alignment={alignment} camera={savedCamera} sceneVersion={scene?.version} liveSize={size} now={progressClock} overlay={matchOverlay} onOverlay={hasOverlay ? setMatchOverlay : undefined} exportUrl={savedCamera ? trackingApi.localizationUrl(jobId, savedCamera.id) : undefined} />
         <p className="room-camera-next-action" role="status">{nextAction}</p>
         <details className="room-manual-calibration" open={!!frozen || scene?.sourceType === "gaussian-ply"}><summary>Manual camera calibration (fallback)</summary><p className="room-help">Use this if automatic camera alignment cannot match enough room background. These points calibrate the camera, not a person. This fallback locates visible feet on the floor; body-depth estimates need automatic camera geometry.</p><div className="room-tracking-actions"><button disabled={!cameraRunning || saveBusy || starting || alignmentBusy} onClick={freezeFrame}>{frozen ? "Take a new frame" : savedCamera ? "Match camera again" : "Match camera to room"}</button>{frozen && <button disabled={saveBusy} onClick={() => { calibrationMode.current = false; setFrozen(null); clearPending(); changePoints(savedCamera?.points ?? []); setFixedConfirmed(false); renderer.current?.setTool("review"); void startPreview(); }}>Return to automatic alignment</button>}</div>
         {frozen && <div className="room-tracking-calibration"><h2>Match the floor</h2><ol><li>Click a visible landmark on the real floor in the frozen image.</li><li>Click the same landmark on the floor in the 3D room.</li><li>Add at least four widely spaced pairs, covering the area where people will walk.</li></ol><p className="room-counter">{points.length} / 16 reference pairs{pending ? " · waiting for room point" : ""}</p>
@@ -572,11 +593,11 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
           <button className="primary" disabled={!fit || !!pending || !name.trim() || saveBusy} onClick={() => void saveCalibration()}>{saveBusy ? "Saving..." : "Save camera position"}</button></div>}</details>
           {!frozen && <div className="room-tracking-controls"><h2>Display humans in the room</h2>
             <PeopleAvatarPicker renderer={renderer} ready={!!scene} />
-            {recognize && faces.status !== "idle" && <p className="room-help" role="status">{faces.status === "loading" ? `Reading faces from the photos of your avatars (${faces.done} of ${faces.total})...`
+            {recognize && faces.status !== "idle" && <p className="room-help" role="status">{faces.status === "loading" ? `Reading faces from the photos of avatars opted in to face recognition (${faces.done} of ${faces.total})...`
               : faces.status === "failed" ? `Face recognition is unavailable: ${faces.error}`
-              : faces.avatars.some(avatar => avatar.faces) ? `Face recognition is ready for ${faces.avatars.filter(avatar => avatar.faces).length} of ${faces.avatars.length} avatar${faces.avatars.length === 1 ? "" : "s"}. A recognized person wears their own avatar, whatever they are wearing. Faces are compared in this browser and are not uploaded.`
-              : faces.avatars.length ? "None of your avatars' photos shows a clear face, so nobody can be recognized. Build an avatar from photos that include the face from the front."
-              : "Build an avatar in the Avatar library to have its owner recognized by face."}</p>}
+              : faces.avatars.some(avatar => avatar.faces) ? `Face recognition is ready for ${faces.avatars.filter(avatar => avatar.faces).length} of ${faces.avatars.length} opted-in avatar${faces.avatars.length === 1 ? "" : "s"}. Only avatars whose owner turned on Avatar library → Recognise me by face in rooms are recognised; a recognised person wears their own avatar, everyone else stays anonymous. Faces are compared in this browser and are not uploaded.`
+              : faces.avatars.length ? "None of the opted-in avatars' photos shows a clear face, so nobody can be recognised. Build the avatar from a video that shows the face from the front."
+              : "No avatar is opted in to face recognition, so everyone stays anonymous. To be recognised, open Avatar library → Recognise me by face in rooms on your own avatar."}</p>}
             <p className="room-help">With an avatar selected and the camera automatically located, the avatar mirrors the visible body pose (arms, legs, torso, head). Hidden limbs use the walk or idle animation.</p>
             {savedCamera && <p className="room-help">Saved camera · room version {savedCamera.sceneVersion} · {savedCamera.geometry ? `automatically aligned with ${savedCamera.geometry.inliers} background matches; ${savedCamera.geometry.reprojectionErrorPx.toFixed(1)} px reprojection error` : `manual floor calibration; ${(savedCamera.fitErrorMeters * 100).toFixed(1)} cm reference fit residual (not physical accuracy)`}</p>}
             {cameraRunning && savedCamera && (!dimensionsMatch || invalidCalibration || savedCamera.sceneVersion !== scene?.version) && <p className="room-notice">The camera source, frame size or room setup changed. Recalibrate before tracking.</p>}
@@ -596,7 +617,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
         <div className="room-view room-tracking-view" ref={host} />
         <div className="room-tracking-actions"><button disabled={!scene || roomLoading} onClick={() => renderer.current?.topView()}>Top view</button><button disabled={!scene || roomLoading} onClick={() => renderer.current?.resetView()}>Reset view</button><button disabled={!people.length} onClick={() => { if (renderer.current?.focusPeople()) setStatus("Showing current human positions in the room."); }}>Find humans</button><label><input type="checkbox" checked={collision} disabled={!scene} onChange={event => { setCollision(event.target.checked); renderer.current?.showCollision(event.target.checked); }} /> Show surfaces</label></div>
         <p className="room-tracking-status" role="status">{status}</p>
-        <details className="room-tracking-notes"><summary>Placement and accuracy</summary><p>Show static room background so automatic alignment can locate the fixed camera. If that fails, the optional manual fallback matches floor landmarks such as tile corners; furniture tops and wall points cannot calibrate the floor.</p><p>Visible feet provide a floor-based position. When feet are hidden, automatic camera geometry can estimate depth from the torso, shoulders or head alone, using adult body dimensions and the height measured while that person's feet were visible. A head above furniture is enough; a camera mounted well above head height gives the best head-only positions. These amber estimates have uncertainty and may be unavailable when the body is too cropped or ambiguous. Children, unusual body proportions and tilted poses can reduce accuracy.</p><p>Keep the camera fixed. Moving it, changing zoom or crop, or editing room setup requires recalibration. Background-match residuals measure alignment consistency, not the physical accuracy of a person's position.</p><p>With face recognition on, a person whose face matches the photos of one of your avatars is shown as that avatar. The comparison runs in this browser; only the matched avatar is shared with the room viewer. Everyone else is a temporary anonymous track. A person seen by several cameras is shown as one marker where their views cross; this uses position only, the system does not recognize identity.</p></details>
+        <details className="room-tracking-notes"><summary>Placement and accuracy</summary><p>Show static room background so automatic alignment can locate the fixed camera. If that fails, the optional manual fallback matches floor landmarks such as tile corners; furniture tops and wall points cannot calibrate the floor.</p><p>Visible feet provide a floor-based position. When feet are hidden, automatic camera geometry can estimate depth from the torso, shoulders or head alone, using adult body dimensions and the height measured while that person's feet were visible. A head above furniture is enough; a camera mounted well above head height gives the best head-only positions. These amber estimates have uncertainty and may be unavailable when the body is too cropped or ambiguous. Children, unusual body proportions and tilted poses can reduce accuracy.</p><p>Keep the camera fixed. Moving it, changing zoom or crop, or editing room setup requires recalibration. Background-match residuals measure alignment consistency, not the physical accuracy of a person's position.</p><p>Face recognition only matches avatars whose owner opted in (Avatar library → Recognise me by face in rooms): a person whose face matches the photos of such an avatar is shown as that avatar. The comparison runs in this browser; only the matched avatar is shared with the room viewer. Everyone else is a temporary anonymous track. A person seen by several cameras is shown as one marker where their views cross; this uses position only, the system does not recognize identity.</p></details>
       </section>
     </div>
   </main>;

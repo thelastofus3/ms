@@ -1,5 +1,5 @@
 import { request } from "../api";
-import type { CameraCalibration, Correspondence, TrackedPerson, TrackingSnapshot } from "./types";
+import type { AlignmentDiagnostics, AlignmentErrorCode, AlignmentStatus, CameraCalibration, Correspondence, LocalizationMethod, TrackedPerson, TrackingSnapshot } from "./types";
 
 const path = (jobId: string) => `/v1/rooms/jobs/${encodeURIComponent(jobId)}/tracking`;
 export type CameraDraft = { name: string; sceneVersion: number; imageWidth: number; imageHeight: number; points: Correspondence[] };
@@ -13,8 +13,12 @@ const apiPerson = ({ id, position, confidence, positionMethod, uncertaintyMeters
 export const frame = (jobId: string, cameraId: string, body: { sceneVersion: number; calibrationRevision: string; streamId: string; sequence: number; capturedAt: number; people: TrackedPerson[] }, signal?: AbortSignal) => request<{ accepted: boolean }>(`${path(jobId)}/cameras/${encodeURIComponent(cameraId)}/frames`, { ...body, people: body.people.map(apiPerson) }, signal);
 export const snapshot = (jobId: string, sceneVersion: number, signal?: AbortSignal) => request<TrackingSnapshot>(`${path(jobId)}?sceneVersion=${sceneVersion}`, undefined, signal);
 export type AlignmentProgress = { startedAt?: number; updatedAt?: number; completed?: number; total?: number; unit?: string; activity?: string; percent?: number | null };
-export type CameraAlignment = { id: string; state: "QUEUED" | "RUNNING" | "READY" | "FAILED" | "APPLIED" | "CANCELLED"; stage: string; error: string | null; createdAt: string; updatedAt?: string; progress?: AlignmentProgress };
-export const locateCamera = (jobId: string, body: { name: string; cameraId: string | null; sceneVersion: number; imageWidth: number; imageHeight: number; imageDataUrl: string }, signal?: AbortSignal) => request<CameraAlignment>(`${path(jobId)}/alignments`, body, signal);
+/** `error` is free-text detail; `errorCode`, `status` and the rest are absent from older room services. */
+export type CameraAlignment = { id: string; state: "QUEUED" | "RUNNING" | "READY" | "FAILED" | "APPLIED" | "CANCELLED"; stage: string; error: string | null; createdAt: string; updatedAt?: string; progress?: AlignmentProgress;
+  errorCode?: AlignmentErrorCode | string | null; status?: AlignmentStatus | string | null; timings?: Record<string, number> | null; diagnostics?: AlignmentDiagnostics | null; frameId?: string | null; method?: LocalizationMethod | string | null; deadlineAt?: string | null };
+/** Contract v1 localization result of a saved camera (Z-up metres, row-major T_world_from_camera). */
+export const localizationUrl = (jobId: string, cameraId: string) => `${path(jobId)}/cameras/${encodeURIComponent(cameraId)}/localization`;
+export const locateCamera = (jobId: string, body: { name: string; cameraId: string | null; sceneVersion: number; imageWidth: number; imageHeight: number; imageDataUrl: string; frameId?: string }, signal?: AbortSignal) => request<CameraAlignment>(`${path(jobId)}/alignments`, body, signal);
 export const alignment = (jobId: string, id: string, signal?: AbortSignal) => request<CameraAlignment>(`${path(jobId)}/alignments/${encodeURIComponent(id)}`, undefined, signal);
 export const applyAlignment = (jobId: string, id: string, signal?: AbortSignal) => request<CameraCalibration>(`${path(jobId)}/alignments/${encodeURIComponent(id)}/apply`, {}, signal);
 export const cancelAlignment = (jobId: string, id: string) => request<CameraAlignment>(`${path(jobId)}/alignments/${encodeURIComponent(id)}/cancel`, {});
