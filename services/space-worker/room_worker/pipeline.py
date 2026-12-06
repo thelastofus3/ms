@@ -14,6 +14,46 @@ from .input_identity import validate_media
 PIPELINE_REVISION = "pinned-inputs-video-overlap-shared-intrinsics-parallax-v3"
 
 
+def release_memory():
+    """Hands memory freed by the collision build back to the system before the trainer starts beside this process."""
+    import ctypes, gc
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def training_images(dataset: Path, work: Path, lease):
+    """The trainer keeps every frame in memory (uint8). 900 frames of 1920x1080 are 5.6 GB, which with the trainer itself
+    outgrew a 12 GB GPU job; above the budget it trains on frames downscaled by 2, 3, ... (camera intrinsics scale with them).
+    Returns (images path, factor); downscaled copies go next to a link to the dataset's images, the dataset stays unchanged."""
+    from PIL import Image
+    from concurrent.futures import ThreadPoolExecutor
+    images = sorted(path for path in (dataset/"images").iterdir() if path.is_file())
+    width, height = Image.open(images[0]).size
+    budget = float(os.environ.get("ROOM_TRAINING_IMAGES_GIB", "4")) * 1024**3
+    factor = 1
+    while len(images) * (width//factor) * (height//factor) * 3 > budget and factor < 4:
+        factor += 1
+    if factor == 1:
+        return dataset/"images", 1
+    root = work/"training-images"
+    shutil.rmtree(root, ignore_errors=True)
+    (root/f"images_{factor}").mkdir(parents=True)
+    (root/"images").symlink_to((dataset/"images").resolve(), target_is_directory=True)
+    lease.progress("Training", f"Preparing frames at 1/{factor} size", 0, len(images), "frames", force=True)
+    def shrink(path):
+        with Image.open(path) as image:
+            # Nerfstudio's "floor" rounding: the size it expects for images_<factor>.
+            image.resize((image.width//factor, image.height//factor), Image.LANCZOS).save(root/f"images_{factor}"/path.name, quality=95)
+    with ThreadPoolExecutor(4) as pool:
+        for done, _ in enumerate(pool.map(shrink, images), 1):
+            if done % 50 == 0:
+                lease.progress("Training", f"Preparing frames at 1/{factor} size", done, len(images), "frames")
+    return root/"images", factor
+
+
 def reconstruct(job, storage, work: Path, lease):
     validate_media(job["media"])
     profile = PROFILES[job["profile"]]
@@ -143,6 +183,7 @@ def reconstruct(job, storage, work: Path, lease):
             # Two passes per frame; measured 16 s + 27 s per 720p frame on an RTX 2060, so 891 frames outran a fixed 8 h limit.
             max(28800, 90 * report["poses"]["registeredFrames"]))
         report["geometry"] = build_collision(dense, output, report["poses"], lease)
+        release_memory()
     schedule = training_schedule(profile, report["poses"]["registeredFrames"])
     report["trainingSchedule"] = schedule
     checkpoint("geometry", ["dataset", "output"])
@@ -166,6 +207,8 @@ def reconstruct(job, storage, work: Path, lease):
         # Nerfstudio 1.1.5 adds max_num_iterations to the checkpoint's next step.
         remaining_steps = max(0, schedule["steps"] - (report["resumedTrainingStep"] + 1))
     if remaining_steps:
+        images_path, factor = training_images(dataset, work, lease)
+        report["trainingDownscale"] = factor
         run(["ns-train", "splatfacto", "--data", dataset, "--output-dir", training,
              *resume_args,
              "--max-num-iterations", remaining_steps, "--vis", "tensorboard",
@@ -173,7 +216,7 @@ def reconstruct(job, storage, work: Path, lease):
              "--pipeline.model.stop-split-at", schedule["split_until"], "--pipeline.model.densify-grad-thresh", profile["gradient"],
              "--pipeline.model.sh-degree", profile["sh"], "--pipeline.model.rasterize-mode", "classic",
              "--pipeline.model.use-scale-regularization", "True", "colmap",
-             "--downscale-factor", "1", "--orientation-method", "none", "--center-method", "none",
+             "--images-path", images_path, "--downscale-factor", factor, "--orientation-method", "none", "--center-method", "none",
              "--auto-scale-poses", "False", "--assume-colmap-world-coordinate-convention", "False", "--scale-factor", "1.0",
              "--load-3D-points", "True"], work, lease, max(28800, remaining_steps))
         configs = sorted(training.rglob("config.yml"))
