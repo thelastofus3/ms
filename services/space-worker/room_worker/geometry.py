@@ -204,6 +204,17 @@ def select_room_model(sparse: Path, image_count: int, work: Path):
     return report
 
 
+def trim_outline(coordinates, tail=2):
+    """Drops stray floor samples before the walking outline is drawn around them. Trimmed along the floor's own main axes: the
+    axes of the first camera cut a room turned 30 degrees to them with straight lines through open floor, and the invisible
+    walls along the walking edge then blocked half the room (2026-12-06)."""
+    centre = np.median(coordinates, axis=0)
+    axes = np.linalg.svd(coordinates - centre, full_matrices=False)[2]
+    along = (coordinates - centre) @ axes.T
+    low, high = np.percentile(along, [tail, 100-tail], axis=0)
+    return coordinates[np.all((along >= low) & (along <= high), axis=1)]
+
+
 def propose_floor(mesh, camera_poses, extent):
     """Suggests a level floor; never silently treat a guessed plane as a reviewed floor."""
     positions = np.array([c[:3, 3] for c in camera_poses])
@@ -251,8 +262,7 @@ def propose_floor(mesh, camera_poses, extent):
     forward /= np.linalg.norm(forward)
     right = np.cross(normal, forward)
     coordinates = np.column_stack(((support-center) @ right, (support-center) @ forward))
-    low, high = np.percentile(coordinates, [2, 98], axis=0)
-    coordinates = coordinates[np.all((coordinates >= low) & (coordinates <= high), axis=1)]
+    coordinates = trim_outline(coordinates)
     # How high above the floor the camera was carried, in reconstruction units. A phone filming a room is held at about
     # chest height, so this is a ruler that needs no tape measure: a room scaled from a distance the user entered 22 % short
     # put avatars against the ceiling and every body-size estimate a metre off (2026-11-15).
@@ -269,6 +279,56 @@ def propose_floor(mesh, camera_poses, extent):
         pass
     return floor
 
+
+
+def fill_floor(vertices, faces, floor, cell):
+    """Closes holes in the reconstructed floor with flat squares on the proposed floor plane. Stereo finds no depth on plain or
+    shiny floors, which left 1-2 m holes: clicks there hit nothing and the collision view looked broken. Squares go where no
+    floor-level surface was reconstructed, inside the outline of the floor that was (under furniture too: it stands on the floor)."""
+    from scipy.spatial import ConvexHull, Delaunay, QhullError
+    normal, origin = np.asarray(floor["normal"], float), np.asarray(floor["point"], float)
+    if not floor.get("supportPoints"):
+        return vertices, faces, 0
+    right = np.cross(normal, [1., 0., 0.] if abs(normal[0]) < 0.9 else [0., 0., 1.])
+    right /= np.linalg.norm(right)
+    forward = np.cross(normal, right)
+    def flat(points):
+        relative = points - origin
+        return np.column_stack((relative @ right, relative @ forward)), relative @ normal
+    # Floor-level triangles, sampled densely: a simplified mesh has large triangles, so their corners alone leave holes looking
+    # covered near their edges and covered floor looking empty in the middle.
+    corners = vertices[faces]
+    level = np.all(np.abs((corners - origin) @ normal) < cell, axis=1)
+    corners = corners[level]
+    if len(corners) < 50:
+        return vertices, faces, 0
+    areas = np.linalg.norm(np.cross(corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]), axis=1) / 2
+    counts = np.minimum(np.ceil(areas / (cell/6)**2).astype(int), 50000) + 1
+    owner = np.repeat(np.arange(len(corners)), counts)
+    u, v = np.random.default_rng(0).random((2, len(owner)))
+    u, v = np.where(u+v > 1, 1-u, u), np.where(u+v > 1, 1-v, v)
+    samples = corners[owner, 0] + u[:, None]*(corners[owner, 1]-corners[owner, 0]) + v[:, None]*(corners[owner, 2]-corners[owner, 0])
+    plane = flat(samples)[0]
+    inside = trim_outline(plane, 1)
+    low, high = inside.min(axis=0), inside.max(axis=0)
+    try:
+        outline = Delaunay(inside[ConvexHull(inside).vertices])
+    except QhullError:
+        return vertices, faces, 0
+    # About 36 samples land in a covered square; one less than a third covered is filled (the filler overlaps the rest).
+    cells, hits = np.unique(np.floor(plane / cell).astype(int), axis=0, return_counts=True)
+    occupied = set(map(tuple, cells[hits >= 12]))
+    squares = [(i, j) for i in range(int(np.floor(low[0]/cell)), int(np.ceil(high[0]/cell)))
+               for j in range(int(np.floor(low[1]/cell)), int(np.ceil(high[1]/cell)))
+               if (i, j) not in occupied and outline.find_simplex([(i+0.5)*cell, (j+0.5)*cell]) >= 0]
+    if not squares:
+        return vertices, faces, 0
+    cells = np.array(squares, float)
+    corners = np.stack([cells, cells+[1, 0], cells+[1, 1], cells+[0, 1]], 1) * cell
+    added = origin + corners[..., :1]*right + corners[..., 1:]*forward
+    base = len(vertices) + np.arange(len(squares))[:, None]*4
+    triangles = np.concatenate([base + [0, 1, 2], base + [0, 2, 3]])
+    return np.vstack([vertices, added.reshape(-1, 3)]), np.vstack([faces, triangles]), len(squares)
 
 
 def build_collision(dense: Path, output: Path, report, lease):
@@ -325,10 +385,11 @@ def build_collision(dense: Path, output: Path, report, lease):
     vertices = np.asarray(mesh.vertices)
     if not np.isfinite(vertices).all() or len(mesh.triangles) == 0:
         raise ValueError("Collision mesh is empty or invalid")
-    scene = trimesh.Trimesh(vertices=vertices, faces=np.asarray(mesh.triangles), process=False)
-    (output / "collision.glb").write_bytes(scene.export(file_type="glb"))
     lease.progress("Floor proposal", "Finding a possible floor and walking boundary", force=True)
     lease.check()
     floor = propose_floor(mesh, [np.linalg.inv(pose(image)) for image in reconstruction.images.values()], extent)
-    return {"triangles": len(mesh.triangles), "integratedDepthViews": integrated, "floorProposal": floor,
+    vertices, faces, filled = fill_floor(vertices, np.asarray(mesh.triangles), floor, voxel*4)
+    scene = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    (output / "collision.glb").write_bytes(scene.export(file_type="glb"))
+    return {"triangles": len(faces), "integratedDepthViews": integrated, "floorProposal": floor, "filledFloorCells": filled,
             "voxelSizeInReconstructionUnits": voxel, "requiresReview": True}

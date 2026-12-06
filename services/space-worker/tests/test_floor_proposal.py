@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 import open3d as o3d
-from room_worker.geometry import propose_floor
+from room_worker.geometry import propose_floor, fill_floor, trim_outline
 
 
 def quad(corners, cells=12):
@@ -59,6 +59,49 @@ class FloorProposal(unittest.TestCase):
         self.assertGreater(np.array(proposal["normal"]) @ self.up, np.cos(np.radians(2)))
         self.assertEqual(len(proposal["floorPoints"]), 3)
         self.assertNotIn("boundary", proposal)
+
+
+class FloorFillTest(unittest.TestCase):
+    def test_holes_in_the_floor_are_closed_on_the_floor_plane(self):
+        # A 4 x 4 m floor of 0.5 m squares (a simplified mesh: big triangles) with a 2 m hole (plain floor without stereo
+        # depth), plus a wall.
+        floor_vertices, floor_faces = quad([[0, 0, 0], [4, 0, 0], [0, 0, 4]], cells=8)
+        corners = floor_vertices[floor_faces]
+        floor_faces = floor_faces[~np.all((np.abs(corners[..., 0]-2) <= 1) & (np.abs(corners[..., 2]-2) <= 1), axis=1)]
+        wall_vertices, wall_faces = quad([[0, 0, 0], [4, 0, 0], [0, 2.5, 0]], cells=8)
+        vertices = np.vstack([floor_vertices, wall_vertices])
+        faces = np.vstack([floor_faces, wall_faces + len(floor_vertices)])
+        floor = {"normal": [0., 1., 0.], "point": [0., 0., 0.], "supportPoints": 1000}
+        filled_vertices, filled_faces, count = fill_floor(vertices, faces, floor, 0.12)
+        added = filled_vertices[len(vertices):]
+        self.assertGreater(count, 20)
+        self.assertEqual(len(filled_faces), len(faces) + count*2)
+        # Squares at the hole's edge that the floor already covers by a third or more stay out.
+        self.assertGreater(count * 0.12**2, 2**2 * 0.8)
+        self.assertTrue(np.allclose(added[:, 1], 0))
+        # Only the hole is filled: every square's centre lies in it, nothing outside the floor's outline.
+        centres = added.reshape(-1, 4, 3).mean(axis=1)
+        self.assertTrue(np.all((np.abs(centres[:, 0]-2) < 1) & (np.abs(centres[:, 2]-2) < 1)))
+
+    def test_no_reconstructed_floor_adds_nothing(self):
+        vertices = np.random.default_rng(0).uniform(0, 3, (500, 3))
+        floor = {"normal": [0., 1., 0.], "point": [0., 0., 0.], "supportPoints": 0}
+        self.assertEqual(fill_floor(vertices, np.array([[0, 1, 2]]), floor, 0.1)[2], 0)
+
+
+class OutlineTest(unittest.TestCase):
+    def test_a_turned_room_keeps_its_corners(self):
+        # An 8 x 4 m floor turned 30 degrees, plus a few stray samples far outside it.
+        rng = np.random.default_rng(1)
+        local = rng.uniform([-4, -2], [4, 2], (20000, 2))
+        turn = np.radians(30)
+        rotation = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+        points = np.vstack([local @ rotation.T, rng.uniform(-9, 9, (40, 2))])
+        kept = trim_outline(points) @ rotation
+        # The outline still reaches (nearly) every corner of the room; axis-aligned trimming cut them off by a metre.
+        for corner in ([-4, -2], [4, -2], [4, 2], [-4, 2]):
+            self.assertLess(np.min(np.linalg.norm(kept - corner, axis=1)), 0.3)
+        self.assertTrue(np.all(np.abs(kept) <= [4.2, 2.2]))
 
 
 if __name__ == "__main__":
