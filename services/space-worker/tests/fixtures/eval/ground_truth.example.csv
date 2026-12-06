@@ -1,0 +1,10 @@
+# SYNTHETIC EXAMPLE for tests and as a template - NOT measurements. Replace with independently measured values.
+# Frame: contract room frame (right-handed, Z up, metres). R = OpenCV camera->world rotation, 9 numbers row-major.
+# gt_sigma_*: 1-sigma uncertainty of the ground-truth measurement itself. Negatives (another space): leave C_* and R empty.
+query_id,image,camera_id,scene,split,C_x,C_y,C_z,R,gt_sigma_pos_m,gt_sigma_rot_deg,lighting,occlusion,persons,pose_id,repetition
+r1,ref/r1.jpg,cam1,room,reference,0,0,1,1 0 0 0 1 0 0 0 1,0.01,0.5,day,none,0,p00,1
+q1,test/q1.jpg,cam1,room,test,1,2,1.5,1 0 0 0 1 0 0 0 1,0.01,0.5,day,none,0,p01,1
+q2,test/q2.jpg,cam1,room,test,1,2,1.5,1 0 0 0 1 0 0 0 1,0.01,0.5,night,partial,1,p01,2
+q3,test/q3.jpg,cam2,room,test,0,0,2,0 -1 0 1 0 0 0 0 1,0.02,1.0,day,none,0,p02,1
+n1,negative/n1.jpg,cam1,negative,test,,,,,,,day,none,0,,
+n2,negative/n2.jpg,cam2,negative,test,,,,,,,night,none,0,,
