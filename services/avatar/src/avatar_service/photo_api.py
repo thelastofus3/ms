@@ -66,6 +66,22 @@ def resolve_account(token):
         raise HTTPException(503, "Authentication service unavailable") from None
 
 
+def face_recognition(item):
+    """Building one's own avatar is the consent to be recognised by it, so a missing setting means on; the owner can opt out."""
+    setting = item.get("face_recognition")
+    setting = setting if isinstance(setting, dict) else {}
+    return {"enabled": setting.get("enabled") is not False, "updated_at": setting.get("updated_at")}
+
+
+def usable_frames(item, job):
+    """Images served as the set's photos: the uploaded photos, or the frames the worker extracted from a video."""
+    if item.get("kind") != "video":
+        return item.get("photo_count", 0)
+    stage = next((stage for stage in (job or {}).get("stages", []) if stage.get("id") == "frames"), {})
+    frames = (stage.get("metrics") or {}).get("frames", 0)
+    return frames if isinstance(frames, int) and frames > 0 else 0
+
+
 def create_photo_app(data_dir=None):
     root = Path(
         data_dir or os.getenv("PHOTO_DATA_DIR", ".runtime/photo-captures")
@@ -171,6 +187,7 @@ def create_photo_app(data_dir=None):
         item = json.loads((path / "capture.json").read_text(encoding="utf-8"))
         item.pop("message", None)
         item["job"] = read_job(path)
+        item["face_recognition"] = face_recognition(item)
         return item
 
     def capture(request, capture_id):
@@ -201,6 +218,20 @@ def create_photo_app(data_dir=None):
     def captures(request: Request):
         items = [summary(p.parent) for p in directory(request).glob("*/capture.json")]
         return sorted(items, key=lambda item: item["created_at"], reverse=True)
+
+    @app.get("/v1/photo-captures/recognition-gallery")
+    def recognition_gallery(request: Request):
+        """The only source a browser may build a face gallery from: the caller's finished avatars that did not opt out.
+        `version` changes with every consent change, so face descriptors a browser cached for an earlier state are not reused."""
+        gallery = []
+        for item in captures(request):
+            job, consent = item["job"], item["face_recognition"]
+            frames = usable_frames(item, job)
+            if consent["enabled"] and job and job.get("state") == "done" and (job.get("result") or {}).get("rig") and frames:
+                gallery.append({"id": item["id"], "created_at": item["created_at"], "kind": item.get("kind", "photos"),
+                                "photo_count": item.get("photo_count", 0), "frames": frames,
+                                "version": f"{item['created_at']}:{frames}:{consent['updated_at'] or ''}"})
+        return gallery
 
     @app.post("/v1/photo-captures/video", status_code=201)
     async def upload_video(request: Request):
@@ -343,6 +374,27 @@ def create_photo_app(data_dir=None):
             temporary.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
             temporary.replace(path / "job.json")
         return job
+
+    @app.post("/v1/photo-captures/{capture_id}/face-recognition")
+    async def set_face_recognition(capture_id: str, request: Request):
+        """Owner's opt-out (or back in) of being recognised by this avatar's face in rooms."""
+        path = capture(request, capture_id)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            raise HTTPException(422, 'Send {"enabled": true} or {"enabled": false}')
+        with claim_lock:
+            job = read_job(path)
+            if not job or job.get("state") != "done":
+                raise HTTPException(409, "Face recognition can be set once the avatar is built")
+            item = json.loads((path / "capture.json").read_text(encoding="utf-8"))
+            item["face_recognition"] = {"enabled": body["enabled"], "updated_at": datetime.now(timezone.utc).isoformat()}
+            temporary = path / "capture.tmp"
+            temporary.write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(path / "capture.json")
+        return summary(path)
 
     @app.get("/v1/photo-captures/{capture_id}/job")
     def job_status(capture_id: str, request: Request):

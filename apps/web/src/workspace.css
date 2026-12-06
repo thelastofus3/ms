@@ -209,6 +209,9 @@
 .avatar-job-actions { display:flex; gap:8px; }
 .avatar-job-actions button { padding:7px 12px; }
 .avatar-job-log { max-height:260px; overflow:auto; margin:0; padding:12px 14px; background:var(--scene); border-radius:10px; font-size:12px; line-height:1.5; white-space:pre-wrap; color:#cdd5ee; }
+.avatar-face-recognition { margin:4px 0 10px; }
+.avatar-face-recognition label { display:flex; gap:8px; align-items:center; font-weight:600; }
+.avatar-face-recognition p { margin:2px 0 0 24px; }
 .avatar-previews { display:flex; gap:12px; flex-wrap:wrap; }
 .avatar-previews figure { margin:0; }
 .avatar-previews img { height:220px; border:1px solid var(--line); border-radius:10px; background:#fff; }

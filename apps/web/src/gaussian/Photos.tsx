@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type Capture, frameCount, isActive, JobProgress, MAX_VIDEO_BYTES, MIN_AVATAR_PHOTOS, photoApi, photoRequest, uploadVideo } from "./avatarJobs";
+import { type Capture, frameCount, isActive, JobProgress, MAX_VIDEO_BYTES, MIN_AVATAR_PHOTOS, notifyFaceGalleryChanged, photoApi, photoRequest, uploadVideo } from "./avatarJobs";
 
 export function Photos({ captureAllowed }: { captureAllowed: boolean }) {
   const [captures, setCaptures] = useState<Capture[]>([]), [error, setError] = useState("");
@@ -52,9 +52,15 @@ export function Photos({ captureAllowed }: { captureAllowed: boolean }) {
   });
   const build = (id: string) => act(async () => replace(id, { job: await photoRequest(`/${id}/generate`, { method: "POST" }) }));
   const cancel = (id: string) => act(async () => replace(id, { job: await photoRequest(`/${id}/job/cancel`, { method: "POST" }) }));
+  const recognise = (id: string, enabled: boolean) => act(async () => {
+    const item: Capture = await photoRequest(`/${id}/face-recognition`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }) });
+    replace(id, { face_recognition: item.face_recognition });
+    notifyFaceGalleryChanged();
+  });
   const remove = (id: string) => act(async () => {
     await photoRequest(`/${id}`, { method: "DELETE" });
     setCaptures(items => items.filter(item => item.id !== id));
+    notifyFaceGalleryChanged();
   });
   return <section className="photo-workspace" aria-label="Avatar sources">
     {captureAllowed ? <div className="photo-upload">
@@ -118,6 +124,10 @@ export function Photos({ captureAllowed }: { captureAllowed: boolean }) {
               {job.result.gaussians.toLocaleString("en-US")} Gaussians · {(job.result.bytes / 1024 ** 2).toFixed(0)} MB
               {job.result.heldOut.psnr !== undefined && ` · quality on unseen frames: PSNR ${job.result.heldOut.psnr.toFixed(1)} dB, SSIM ${job.result.heldOut.ssim?.toFixed(3)}`}
             </p>}
+            {job?.state === "done" && <div className="avatar-face-recognition">
+              <label><input type="checkbox" disabled={busy} checked={item.face_recognition?.enabled !== false} onChange={e => void recognise(item.id, e.target.checked)} /> Recognise me by face in rooms</label>
+              <p className="gaussian-note">On for avatars you built yourself; only you can change it. A person recognised by live cameras wears this avatar; nobody else is identified. Faces are compared in the browser; descriptors are not uploaded. Turning this off removes the avatar from recognition immediately.</p>
+            </div>}
             {job?.state === "done" && !!job.result?.previews.length && <div className="avatar-previews">
               {job.result.previews.map(name => <figure key={name}><img loading="lazy" src={`${photoApi}/${item.id}/avatar/previews/${name}`} alt="Held-out frame and avatar render" /><figcaption>Source frame · avatar render (not used in training)</figcaption></figure>)}
             </div>}

@@ -11,7 +11,8 @@ const STORAGE_KEY = "room-viewer-people-avatar";
 export const DEFAULT_AVATAR = "default", DEFAULT_AVATAR_URL = "/default-avatar";
 
 /**
- * How people appear in the room: someone recognised by face wears their own avatar, everyone else the look chosen here
+ * How people appear in the room: someone recognised by face wears their own avatar (only avatars that did not opt out of
+ * recognition in the library), everyone else the look chosen here
  * (a green marker or one of the account's avatars). The choices are shared by Room viewer and Live cameras.
  */
 export function PeopleAvatarPicker({ renderer, ready }: { renderer: RefObject<RoomRenderer | undefined>; ready: boolean }) {
@@ -39,7 +40,7 @@ export function PeopleAvatarPicker({ renderer, ready }: { renderer: RefObject<Ro
   }, [ready, selected, renderer]);
   useEffect(() => { if (ready) renderer.current?.setPersonalAvatars(recognize ? rigUrl : null); }, [ready, recognize, renderer]);
   return <>
-    <label className="room-people-recognition"><input type="checkbox" checked={recognize} onChange={e => setRecognitionEnabled(e.target.checked)} /> Recognize people by face</label>
+    <label className="room-people-recognition"><input type="checkbox" checked={recognize} onChange={e => setRecognitionEnabled(e.target.checked)} /> Recognize people by face <small title="Avatar library → Recognise me by face in rooms">(only avatars that opted in)</small></label>
     <label className="room-people-avatar">{recognize ? "Unrecognized people as" : "Show people as"} <select aria-label="Show people as" value={selected} onChange={e => { setChosen(e.target.value); localStorage.setItem(STORAGE_KEY, e.target.value); }}>
       <option value="">Green markers</option>
       {defaultAvailable && <option value={DEFAULT_AVATAR}>Default avatar · 24 photos</option>}

@@ -290,3 +290,66 @@ def test_video_set_is_streamed_validated_and_gets_a_frames_stage(tmp_path):
     assert alice.post("/v1/photo-captures/video", content=webm, headers={"Content-Type": "video/webm"}).status_code == 201
     uploader = client_for(app, "s")
     assert uploader.post("/v1/photo-captures/video", content=webm, headers={"Content-Type": "video/webm"}).status_code == 403
+
+
+def finish(folder, rig=True, frames=None):
+    import json
+    stages = [{"id": "frames", "state": "done", "metrics": {"frames": frames}}] if frames else []
+    (folder / "job.json").write_text(json.dumps({"state": "done", "stages": stages, "result": {"rig": rig}}))
+
+
+def test_face_recognition_is_on_for_own_avatars_and_the_owner_can_opt_out(tmp_path):
+    import json
+    from avatar_service.photo_api import create_photo_app
+
+    app = create_photo_app(tmp_path)
+    alice, bob = client_for(app), client_for(app, "b")
+    built = alice.post("/v1/photo-captures", files=[("photos", photo())] * 8).json()
+    unfinished = alice.post("/v1/photo-captures", files=[("photos", photo())] * 8).json()
+    no_rig = alice.post("/v1/photo-captures", files=[("photos", photo())] * 8).json()
+    folder = tmp_path / ALICE / built["id"]
+    finish(folder)
+    finish(tmp_path / ALICE / no_rig["id"], rig=False)
+    toggle = lambda client, item, enabled: client.post(f"/v1/photo-captures/{item['id']}/face-recognition", json={"enabled": enabled})
+    # An existing avatar (no setting stored) built from the owner's own capture is recognised by default.
+    assert "face_recognition" not in json.loads((folder / "capture.json").read_text())
+    assert alice.get(f"/v1/photo-captures/{built['id']}").json()["face_recognition"] == {"enabled": True, "updated_at": None}
+    gallery = alice.get("/v1/photo-captures/recognition-gallery").json()
+    assert [entry["id"] for entry in gallery] == [built["id"]]
+    assert gallery[0]["frames"] == 8 and gallery[0]["photo_count"] == 8 and gallery[0]["kind"] == "photos"
+    first = gallery[0]["version"]
+    assert bob.get("/v1/photo-captures/recognition-gallery").json() == []
+    # Only the owner may change it, only for a built avatar, only with a boolean, only from the app's origin.
+    assert toggle(bob, built, False).status_code == 404
+    assert toggle(alice, unfinished, False).status_code == 409
+    assert alice.post(f"/v1/photo-captures/{built['id']}/face-recognition", json={"enabled": "no"}).status_code == 422
+    assert alice.post(f"/v1/photo-captures/{built['id']}/face-recognition", json={"enabled": False},
+                      headers={"Origin": "http://evil.example"}).status_code == 403
+    # An opted-out avatar is never part of the gallery; opting back in gives a new version (cached descriptors are not reused).
+    response = toggle(alice, built, False)
+    assert response.status_code == 200 and response.json()["face_recognition"]["enabled"] is False
+    assert json.loads((folder / "capture.json").read_text())["face_recognition"]["enabled"] is False
+    assert alice.get("/v1/photo-captures/recognition-gallery").json() == []
+    assert toggle(alice, built, True).json()["face_recognition"]["enabled"] is True
+    again = alice.get("/v1/photo-captures/recognition-gallery").json()
+    assert [entry["id"] for entry in again] == [built["id"]] and again[0]["version"] != first
+    # A rebuild keeps the owner's choice.
+    toggle(alice, built, False)
+    assert alice.post(f"/v1/photo-captures/{built['id']}/generate").status_code == 202
+    finish(folder)
+    assert alice.get("/v1/photo-captures/recognition-gallery").json() == []
+
+
+def test_recognition_gallery_uses_extracted_video_frames(tmp_path):
+    from avatar_service.photo_api import create_photo_app
+
+    app = create_photo_app(tmp_path)
+    alice = client_for(app)
+    video = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4096
+    item = alice.post("/v1/photo-captures/video", content=video, headers={"Content-Type": "video/mp4"}).json()
+    finish(tmp_path / ALICE / item["id"])
+    # Without extracted frames there is nothing to read faces from.
+    assert alice.get("/v1/photo-captures/recognition-gallery").json() == []
+    finish(tmp_path / ALICE / item["id"], frames=120)
+    entry, = alice.get("/v1/photo-captures/recognition-gallery").json()
+    assert entry["kind"] == "video" and entry["frames"] == 120 and entry["version"] == f"{item['created_at']}:120:"
