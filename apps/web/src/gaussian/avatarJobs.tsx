@@ -15,6 +15,16 @@ export type AvatarJob = {
 export type Capture = {
   id: string; created_at: string; photo_count: number; status: "photos_ready"; job: AvatarJob | null;
   kind?: "photos" | "video"; video?: { file: string; bytes: number; name: string };
+  /** On for avatars built from the owner's own capture until the owner opts out ("Recognise me by face in rooms"). */
+  face_recognition?: { enabled: boolean; updated_at: string | null };
+};
+/** One entry of `GET /v1/photo-captures/recognition-gallery`: a finished avatar whose owner did not opt out of face recognition. */
+export type GalleryAvatar = { id: string; created_at: string; kind: "photos" | "video"; photo_count: number; frames: number; version: string };
+export const FACE_GALLERY_CHANGED = "room-face-gallery-changed";
+/** Tells this tab (event) and other open tabs (storage) that the set of recognisable avatars changed. */
+export const notifyFaceGalleryChanged = () => {
+  dispatchEvent(new Event(FACE_GALLERY_CHANGED));
+  try { localStorage.setItem(FACE_GALLERY_CHANGED, String(Date.now())); } catch { /* Other tabs pick it up on their next load. */ }
 };
 export const MAX_VIDEO_BYTES = 1024 ** 3;
 /** Number of frames the worker extracted from a video set (0 until the frames stage ran). */

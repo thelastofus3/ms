@@ -1,4 +1,5 @@
 import type { FaceMatch } from "./faces";
+import { revokedAvatars } from "./recognition";
 
 // Measured through the live pipeline (pose → head crop → descriptor) on a 24-view capture against unrelated faces: the owner
 // scored 0.17–0.36 with a head of 24 px or more and up to 0.66 at 17–20 px; other people never came closer than 0.58.
@@ -55,5 +56,6 @@ export class FaceIdentifier {
       rival.identity = undefined; rival.votes.delete(accepted.avatarId); rival.best = Infinity;
     }
   }
-  identity(track: string): string | undefined { return this.records.get(track)?.identity; }
+  /** An avatar whose owner opted out of face recognition meanwhile is no longer given, even to a person already recognised as it. */
+  identity(track: string): string | undefined { const avatarId = this.records.get(track)?.identity; return avatarId && !revokedAvatars.has(avatarId) ? avatarId : undefined; }
 }
