@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://digital-room.local/contracts/space/localization-result-v1",
+  "title": "Camera localization result (LHC Digital Twin integration contract v1)",
+  "description": "Pose of one camera in the room, exported by GET /v1/rooms/jobs/{job}/tracking/cameras/{id}/localization (services/space-api LocalizationExport). Frame room_rh_z_up_meters: right-handed, Z up, metres, XY = floor plane, Z = 0 on the floor. Column vectors: p_world = T_world_from_camera * p_camera; the upper-left 3x3 block is the rotation (det +1), the last column the optical centre, so T[2][3] is the camera height above the floor. Camera axes are OpenCV (x right, y down, z forward); for OpenCV PnP X_c = R_cw X_w + t_cw, R_wc = R_cw^T, C_w = -R_cw^T t_cw. Conversion from the internal room frame (right-handed, Y up, metres, manifest worldFromReconstruction already applied to the COLMAP map, floor at y = floorY; saved camera geometry worldFromCamera = row-major 3x3 R, OpenCV camera to room, and center C): T_world_from_camera = M * [[R, C],[0,0,0,1]] with M = [[1,0,0,0],[0,0,-1,0],[0,1,0,-floorY],[0,0,0,1]], i.e. X' = X, Y' = -Z, Z' = Y - floorY. Inverse: R = M3^T R', C = M3^T (C' + (0,0,floorY)). Test vectors: fixtures/localization-frames.json. The origin is the internal world origin projected onto the floor and X is the internal X axis; their physical placement must be documented per room or re-anchored by a measured transform (room_from_world, reserved). A result that is not 'localized' carries no pose (T_world_from_camera = null) and must not be used for live tracking. Reprojection error is in pixels, not a physical error.",
+  "type": "object",
+  "required": ["schema_version", "room_id", "camera_id", "scene_revision", "geometry_revision", "calibration_id", "ptz_state_revision", "status", "method",
+    "coordinate_system", "camera_axes", "T_world_from_camera", "matrix_layout", "quality", "frame_id", "localized_at"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "room_id": { "type": "string", "minLength": 1, "description": "Linked LHC room id, else \"local:<room job UUID>\"." },
+    "camera_id": { "type": "string", "minLength": 1, "description": "Linked LHC camera id, else \"local:<saved camera UUID>\"." },
+    "scene_revision": { "type": "string", "minLength": 1, "description": "\"<room job UUID>:v<room version>\" the pose was computed for." },
+    "geometry_revision": { "type": "string", "minLength": 1, "description": "LHC video geometry revision, else \"<width>x<height>\" of the calibrated image." },
+    "calibration_id": { "type": "string", "minLength": 1, "description": "Revision of the saved camera calibration; changes whenever the pose is replaced." },
+    "ptz_state_revision": { "type": ["string", "null"] },
+    "status": { "enum": ["localized", "stale", "unlocalized", "failed"] },
+    "method": { "type": ["string", "null"], "pattern": "^[a-z0-9_]{1,64}$",
+      "description": "sift_pnp, aliked_lightglue_pnp, apriltag_pnp, floor_points_homography; sfm_pnp = matched against the room map by a matcher that was not recorded (cameras saved before method recording)." },
+    "coordinate_system": { "const": "room_rh_z_up_meters" },
+    "camera_axes": { "const": "opencv_x_right_y_down_z_forward" },
+    "T_world_from_camera": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/rigid" }] },
+    "matrix_layout": { "const": "row_major" },
+    "quality": {
+      "type": "object", "required": ["inliers", "inlier_ratio", "reprojection_rmse_px"], "additionalProperties": false,
+      "properties": {
+        "inliers": { "type": ["integer", "null"], "minimum": 0 },
+        "inlier_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "reprojection_rmse_px": { "type": ["number", "null"], "minimum": 0 }
+      }
+    },
+    "frame_id": { "type": ["string", "null"] },
+    "localized_at": { "type": ["string", "null"], "format": "date-time" },
+    "limitations": { "type": "array", "uniqueItems": true, "items": { "enum": ["planar_homography_not_full_6dof"] },
+      "description": "planar_homography_not_full_6dof: pose derived from floor point matches (plane-induced pose, assumed square pixels and centred principal point, no distortion)." },
+    "room_from_world": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/rigid" }],
+      "description": "Reserved, not emitted yet: measured re-anchoring from this frame to a physically defined room frame." }
+  },
+  "allOf": [
+    { "if": { "properties": { "status": { "const": "localized" } } }, "then": { "properties": { "T_world_from_camera": { "$ref": "#/$defs/rigid" } } },
+      "else": { "properties": { "T_world_from_camera": { "type": "null" } } } }
+  ],
+  "$defs": {
+    "row": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" } },
+    "rigid": {
+      "type": "array", "minItems": 4, "maxItems": 4,
+      "prefixItems": [{ "$ref": "#/$defs/row" }, { "$ref": "#/$defs/row" }, { "$ref": "#/$defs/row" }, { "const": [0, 0, 0, 1] }],
+      "description": "Row-major 4x4 rigid transform; rotation block orthonormal with det +1."
+    }
+  }
+}
