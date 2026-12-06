@@ -26,20 +26,35 @@ def release_memory():
 
 def training_images(dataset: Path, work: Path, lease):
     """The trainer keeps every frame in memory (uint8). 900 frames of 1920x1080 are 5.6 GB, which with the trainer itself
-    outgrew a 12 GB GPU job; above the budget it trains on frames downscaled by 2, 3, ... (camera intrinsics scale with them).
-    Returns (images path, factor); downscaled copies go next to a link to the dataset's images, the dataset stays unchanged."""
+    outgrew a 12 GB GPU job. Above the budget it first trains on an evenly spread subset of the frames at full resolution
+    (neighbouring video frames see nearly the same thing, while a smaller frame loses detail for good); only when that would
+    leave too few frames does it train on all of them downscaled by 2, 3, ... (camera intrinsics scale with them).
+    Returns (colmap model path, images path, factor); the dataset and its checkpoint stay unchanged."""
     from PIL import Image
     from concurrent.futures import ThreadPoolExecutor
+    from nerfstudio.data.utils import colmap_parsing_utils as colmap
+    model = dataset/"colmap"/"sparse"/"0"
     images = sorted(path for path in (dataset/"images").iterdir() if path.is_file())
     width, height = Image.open(images[0]).size
     budget = float(os.environ.get("ROOM_TRAINING_IMAGES_GIB", "4")) * 1024**3
-    factor = 1
+    fit = int(budget // (width * height * 3))
+    if fit >= len(images):
+        return model, dataset/"images", 1
+    root = work/"training-data"
+    shutil.rmtree(root, ignore_errors=True)
+    if fit >= max(300, len(images) // 2):
+        registered = colmap.read_images_binary(model/"images.bin")
+        ordered = sorted(registered.values(), key=lambda image: image.name)
+        keep = {ordered[round(i * len(ordered) / fit)].id for i in range(min(fit, len(ordered)))}
+        (root/"model").mkdir(parents=True)
+        for name in ("cameras.bin", "points3D.bin"):
+            shutil.copy2(model/name, root/"model"/name)
+        colmap.write_images_binary({key: image for key, image in registered.items() if key in keep}, root/"model"/"images.bin")
+        lease.progress("Training", f"Training on {len(keep)} of {len(ordered)} frames at full resolution", force=True)
+        return root/"model", dataset/"images", 1
+    factor = 2
     while len(images) * (width//factor) * (height//factor) * 3 > budget and factor < 4:
         factor += 1
-    if factor == 1:
-        return dataset/"images", 1
-    root = work/"training-images"
-    shutil.rmtree(root, ignore_errors=True)
     (root/f"images_{factor}").mkdir(parents=True)
     (root/"images").symlink_to((dataset/"images").resolve(), target_is_directory=True)
     lease.progress("Training", f"Preparing frames at 1/{factor} size", 0, len(images), "frames", force=True)
@@ -51,7 +66,7 @@ def training_images(dataset: Path, work: Path, lease):
         for done, _ in enumerate(pool.map(shrink, images), 1):
             if done % 50 == 0:
                 lease.progress("Training", f"Preparing frames at 1/{factor} size", done, len(images), "frames")
-    return root/"images", factor
+    return model, root/"images", factor
 
 
 def reconstruct(job, storage, work: Path, lease):
@@ -207,7 +222,7 @@ def reconstruct(job, storage, work: Path, lease):
         # Nerfstudio 1.1.5 adds max_num_iterations to the checkpoint's next step.
         remaining_steps = max(0, schedule["steps"] - (report["resumedTrainingStep"] + 1))
     if remaining_steps:
-        images_path, factor = training_images(dataset, work, lease)
+        colmap_path, images_path, factor = training_images(dataset, work, lease)
         report["trainingDownscale"] = factor
         run(["ns-train", "splatfacto", "--data", dataset, "--output-dir", training,
              *resume_args,
@@ -216,7 +231,7 @@ def reconstruct(job, storage, work: Path, lease):
              "--pipeline.model.stop-split-at", schedule["split_until"], "--pipeline.model.densify-grad-thresh", profile["gradient"],
              "--pipeline.model.sh-degree", profile["sh"], "--pipeline.model.rasterize-mode", "classic",
              "--pipeline.model.use-scale-regularization", "True", "colmap",
-             "--images-path", images_path, "--downscale-factor", factor, "--orientation-method", "none", "--center-method", "none",
+             "--colmap-path", colmap_path, "--images-path", images_path, "--downscale-factor", factor, "--orientation-method", "none", "--center-method", "none",
              "--auto-scale-poses", "False", "--assume-colmap-world-coordinate-convention", "False", "--scale-factor", "1.0",
              "--load-3D-points", "True"], work, lease, max(28800, remaining_steps))
         configs = sorted(training.rglob("config.yml"))
