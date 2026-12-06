@@ -30,6 +30,12 @@ public class AlignmentController {
     private static final Map<String,String> STAGES=Map.of("load_room_map","loading_map","extract_features","extracting","match_room","matching",
             "estimate_pose","estimating_pose","validate_pose","validating");
     /** Public contract status, derived from the stored state, worker stage and failure code (never stored). */
+    /** The worker publishes its warm/cold processing budget in progress.deadlineAt (epoch ms); the ten-minute expiry stays the upper bound. */
+    static java.time.Instant deadlineAt(java.time.Instant created,JsonNode progress) {
+        var expiry=created.plusSeconds(600);var budget=progress==null ? null:progress.path("deadlineAt");
+        if(budget==null || !budget.isIntegralNumber() || budget.asLong()<=created.toEpochMilli() || budget.asLong()>=expiry.toEpochMilli())return expiry;
+        return java.time.Instant.ofEpochMilli(budget.asLong());
+    }
     static String publicStatus(String state,String stage,String errorCode) {
         return switch(state==null ? "":state) {
             case "QUEUED" -> "queued";
@@ -64,7 +70,8 @@ public class AlignmentController {
         result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());result.put("deadlineAt",created.plusSeconds(600).toString());
         result.put("frameId",row.get("frame_id"));
         try {
-            result.put("progress",row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString()));
+            JsonNode progress=row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString());
+            result.put("progress",progress);result.put("deadlineAt",deadlineAt(created,progress).toString());
             result.put("timings",row.get("timings")==null ? json.createObjectNode():json.readTree(row.get("timings").toString()));
             JsonNode diagnostics=row.get("diagnostics")==null ? null:json.readTree(row.get("diagnostics").toString());
             if(diagnostics!=null && diagnostics.isNull())diagnostics=null;

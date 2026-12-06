@@ -1,5 +1,7 @@
 package room;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import static org.junit.jupiter.api.Assertions.*;
@@ -27,5 +29,15 @@ class AlignmentStatusTest {
             "CANCELLED,cancelled,CANCELLED,cancelled"})
     void mapsStoredStateStageAndCodeToThePublicStatus(String state,String stage,String code,String expected) {
         assertEquals(expected,AlignmentController.publicStatus(state,stage,code));
+    }
+
+    @Test
+    void deadlineFollowsTheWorkerBudgetWithinTheTenMinuteExpiry() throws Exception {
+        var json=new ObjectMapper();var created=java.time.Instant.parse("2026-12-06T10:00:00Z");
+        assertEquals(created.plusSeconds(600),AlignmentController.deadlineAt(created,json.readTree("{}")));
+        assertEquals(created.plusSeconds(600),AlignmentController.deadlineAt(created,null));
+        assertEquals(created.plusSeconds(32),AlignmentController.deadlineAt(created,json.readTree("{\"deadlineAt\":"+created.plusSeconds(32).toEpochMilli()+"}")));
+        assertEquals(created.plusSeconds(600),AlignmentController.deadlineAt(created,json.readTree("{\"deadlineAt\":"+created.plusSeconds(900).toEpochMilli()+"}")));
+        assertEquals(created.plusSeconds(600),AlignmentController.deadlineAt(created,json.readTree("{\"deadlineAt\":\"soon\"}")));
     }
 }

@@ -123,7 +123,15 @@ services:
       ROOM_SCRATCH: /scratch
       OMP_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "4"
-    volumes: ["room-scratch:/scratch:ro"]
+      ROOM_LOCALIZER_TORCH_THREADS: "4"
+      # Per-revision room map cache (SIFT, retrieval, ALIKED subset), least recently used rooms evicted above the cap.
+      ROOM_LOCALIZER_CACHE: /cache
+      ROOM_LOCALIZER_CACHE_GIB: ${ROOM_LOCALIZER_CACHE_GIB:-8}
+      ROOM_LOCALIZER_WARM_TIMEOUT_S: ${ROOM_LOCALIZER_WARM_TIMEOUT_S:-30}
+      ROOM_LOCALIZER_COLD_TIMEOUT_S: ${ROOM_LOCALIZER_COLD_TIMEOUT_S:-90}
+      # 1 = previous COLMAP-subprocess path (comparison baseline, one release).
+      ROOM_LOCALIZER_LEGACY: ${ROOM_LOCALIZER_LEGACY:-0}
+    volumes: ["room-scratch:/scratch:ro", "room-localizer-cache:/cache"]
     depends_on:
       room-api: { condition: service_healthy }
     restart: unless-stopped
@@ -256,6 +264,7 @@ volumes:
   room-db:
   room-storage:
   room-scratch:
+  room-localizer-cache:
   avatar-lhmpp-env:
   avatar-lhm-env:
   avatar-photos:

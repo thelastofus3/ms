@@ -30,9 +30,13 @@ def write_json(path, value):
 
 
 def reference(image, camera, scale):
-    matrix = np.asarray(image.cam_from_world.matrix())
+    return make_reference(image.name, np.asarray(image.cam_from_world.matrix()), camera, scale)
+
+
+def make_reference(name, matrix, camera, scale):
+    matrix = np.asarray(matrix, dtype=float)
     rotation, translation = matrix[:, :3], matrix[:, 3]
-    return {'name': image.name, 'camera': camera, 'matrix': matrix, 'rotation': rotation,
+    return {'name': name, 'camera': camera, 'matrix': matrix, 'rotation': rotation,
             'translation': translation, 'center': -rotation.T @ translation, 'scale': scale}
 
 
@@ -196,22 +200,89 @@ def guided_raw(raw, hypothesis, size):
     return pixels[mask], points[mask]
 
 
-def improve_order(names, checked, model, hypothesis, scale):
+def improve_order(names, checked, references, hypothesis, scale):
+    """`references`: name -> reference dict of every registered view. Nearby distinct viewpoints of the hypothesis come next."""
     matrix = np.asarray(hypothesis['pose'])
     center, forward = -matrix[:, :3].T @ matrix[:, 3], matrix[:, :3].T @ np.array([0., 0., 1.])
     ranked = []
-    for image in model.images.values():
-        ref = reference(image, model.cameras[image.camera_id], scale)
+    for name, ref in references.items():
         direction = ref['rotation'].T @ np.array([0., 0., 1.])
-        ranked.append((np.linalg.norm(ref['center']-center)*scale+2*(1-direction@forward), image.name, ref['center']))
+        ranked.append((np.linalg.norm(ref['center']-center)*scale+2*(1-direction@forward), name, ref['center']))
     extra, centers = [], []
-    for _, name, location in sorted(ranked):
+    for _, name, location in sorted(ranked, key=lambda item: item[:2]):
         if name not in names[:checked] and all(np.linalg.norm(location-c)*scale > .15 for c in centers):
             extra.append(name)
             centers.append(location)
             if len(extra) == 20:
                 break
     return list(dict.fromkeys(names[:checked]+extra+names[checked:]))[:48]
+
+
+def search(query_pixels, names, references, features, verified, raw, manifest, size, live_size, solve, progress, deadline, scale, check=lambda: None):
+    """Match the query against reference views in order; at 12/24/36/all views triangulate tracks and try a pose.
+
+    `features(name)` -> (reference keypoints, [(query index, reference index)] matches, static mask or None);
+    `solve(pixels, points)` -> pose dict or None. Every returned pose passed `validated_registration`.
+    """
+    tracks = collections.defaultdict(list)
+    checked, rejected = 0, None
+    while checked < len(names):
+        check()
+        if time.monotonic() >= deadline:
+            raise loc.LocalizationError('Additional camera matching timed out. Retry with more static room background.', 'WORKER_TIMEOUT', rejected)
+        name = names[checked]
+        keypoints, matches, static = features(name)
+        ref = references[name]
+        for qi, ri in matches:
+            if static is not None and not static[ri]:
+                continue
+            item = observation(ref, keypoints[ri])
+            if np.isfinite(item['ray']).all():
+                tracks[int(qi)].append(item)
+        checked += 1
+        progress('match_room', checked, len(names), 'room views compared', 'Matching camera background using stronger image features')
+        if checked not in (12, 24, 36, len(names)):
+            continue
+        progress('estimate_pose', 0, len(tracks), 'background tracks', 'Recovering static landmarks from registered room cameras')
+        accepted = []
+        for i, (qi, observations) in enumerate(tracks.items()):
+            point = triangulate_track(observations, deadline)
+            if point is not None:
+                accepted.append((qi, point))
+            if i % 32 == 0:
+                check()
+                progress('estimate_pose', i+1, len(tracks), 'background tracks', 'Recovering static landmarks from registered room cameras')
+        learned = (np.asarray(query_pixels)[[qi for qi, _ in accepted]].reshape(-1, 2), np.asarray([p for _, p in accepted]).reshape(-1, 3))
+        hypothesis = solve(*learned)
+        # The learned landmarks stand on their own: mixing in every classic match first buried 43 good points under ~400
+        # unrelated ones and the support share fell to 8 % (2026-11-15). Classic matches join only where they agree with the
+        # learned camera, which unrelated matches do by chance about once in 20 000.
+        sets = [learned, distinct_union(verified, learned)]
+        if plausible_hypothesis(hypothesis, manifest, size, live_size):
+            sets.insert(1, distinct_union(learned, guided_raw(verified, hypothesis, size), guided_raw(raw, hypothesis, size)))
+            names = improve_order(names, checked, references, hypothesis, scale)
+        best = None
+        for pixels, points in sets:
+            check()
+            pose = solve(pixels, points)
+            if pose is None:
+                continue
+            try:
+                loc.validated_registration(pose, pixels, manifest, size, live_size, method='aliked_lightglue_pnp', references_checked=checked)
+            except loc.LocalizationError as error:
+                # Keep the strongest rejected hypothesis so the final failure can explain itself.
+                if error.diagnostics and (rejected is None or error.diagnostics['inliers'] > rejected['inliers']):
+                    rejected = error.diagnostics
+                continue
+            if best is None or sum(pose['inliers']) > sum(best[0]['inliers']):
+                best = pose, pixels, points
+        if best:
+            pose, pixels, points = best
+            progress('validate_pose', sum(pose['inliers']), len(pose['inliers']), 'consistent background landmarks', 'Camera pose passed room, lens and background coverage checks')
+            return {'pose': pose, 'imagePoints': pixels.tolist(), 'roomPoints': np.asarray(points).tolist(), 'referencesChecked': checked,
+                    'triangulatedPoints': len(accepted)}
+    raise loc.LocalizationError('Static background could not validate a camera pose after additional feature matching. Keep the camera fixed, improve lighting and show more of this room before retrying.',
+                                'NO_MATCH', rejected)
 
 
 def run(config_path, output_path, progress_path):
@@ -240,8 +311,8 @@ def run(config_path, output_path, progress_path):
     with torch.inference_mode():
         query = extractor.extract(load_image(config['query']), resize=1024)
     query_pixels = query['keypoints'][0].numpy()
-    tracks = collections.defaultdict(list)
     images = {image.name: image for image in model.images.values()}
+    references = {image.name: reference(image, model.cameras[image.camera_id], scale) for image in model.images.values()}
     root = (Path(config['attempt'])/'dataset/images').resolve()
     masks = Path(config['attempt'])/'dataset/masks'
     pools = []
@@ -251,77 +322,36 @@ def run(config_path, output_path, progress_path):
         except loc.LocalizationError:
             pools.append((np.empty((0, 2)), np.empty((0, 3))))
     verified, raw = pools
-    checked, rejected = 0, None
-    while checked < len(names):
-        if time.monotonic() >= deadline:
-            raise loc.LocalizationError('Additional camera matching timed out. Retry with more static room background.', 'WORKER_TIMEOUT', rejected)
-        name = names[checked]
+
+    def features(name):
         image = images[name]
         camera = model.cameras[image.camera_id]
         path = (root/name).resolve()
         if not path.is_relative_to(root) or not path.is_file():
             raise loc.LocalizationError('The room source images are unavailable. Reconstruct the room or use floor matching.', 'MAP_UNAVAILABLE')
         with torch.inference_mode():
-            features = extractor.extract(load_image(path), resize=1024)
-            matches = matcher({'image0': query, 'image1': features})['matches'][0].numpy()
-        if not np.allclose(features['image_size'][0].numpy(), [camera.width, camera.height], atol=1):
+            reference_features = extractor.extract(load_image(path), resize=1024)
+            matches = matcher({'image0': query, 'image1': reference_features})['matches'][0].numpy()
+        if not np.allclose(reference_features['image_size'][0].numpy(), [camera.width, camera.height], atol=1):
             raise loc.LocalizationError('Room source image dimensions disagree with its camera map.', 'MAP_UNAVAILABLE')
-        keypoints = features['keypoints'][0].numpy()
+        keypoints = reference_features['keypoints'][0].numpy()
         mask_path = masks/Path(name).with_suffix('.png')
-        mask = np.asarray(Image.open(mask_path).convert('L')) > 127 if mask_path.is_file() else None
-        ref = reference(image, camera, scale)
-        for qi, ri in matches:
-            pixel = keypoints[ri]
-            x, y = np.rint(pixel).astype(int)
-            if mask is not None and (y < 0 or x < 0 or y >= mask.shape[0] or x >= mask.shape[1] or not mask[y, x]):
-                continue
-            item = observation(ref, pixel)
-            if np.isfinite(item['ray']).all():
-                tracks[int(qi)].append(item)
-        checked += 1
-        progress('match_room', checked, len(names), 'room views compared', 'Matching camera background using stronger image features')
-        if checked not in (12, 24, 36, len(names)):
-            continue
-        progress('estimate_pose', 0, len(tracks), 'background tracks', 'Recovering static landmarks from registered room cameras')
-        accepted = []
-        for i, (qi, observations) in enumerate(tracks.items()):
-            point = triangulate_track(observations, deadline)
-            if point is not None:
-                accepted.append((qi, point))
-            if i % 32 == 0:
-                progress('estimate_pose', i+1, len(tracks), 'background tracks', 'Recovering static landmarks from registered room cameras')
-        learned = (query_pixels[[qi for qi,_ in accepted]], np.asarray([p for _,p in accepted]).reshape(-1, 3))
-        hypothesis = solve(*learned, folder, size, live_size)
-        # The learned landmarks stand on their own: mixing in every classic match first buried 43 good points under ~400
-        # unrelated ones and the support share fell to 8 % (2026-11-15). Classic matches join only where they agree with the
-        # learned camera, which unrelated matches do by chance about once in 20 000.
-        sets = [learned, distinct_union(verified, learned)]
-        if plausible_hypothesis(hypothesis, manifest, size, live_size):
-            sets.insert(1, distinct_union(learned, guided_raw(verified, hypothesis, size), guided_raw(raw, hypothesis, size)))
-            names = improve_order(names, checked, model, hypothesis, scale)
-        best = None
-        for pixels, points in sets:
-            pose = solve(pixels, points, folder, size, live_size)
-            if pose is None:
-                continue
-            try:
-                loc.validated_registration(pose, pixels, manifest, size, live_size, method='aliked_lightglue_pnp', references_checked=checked)
-            except loc.LocalizationError as error:
-                # Keep the strongest rejected hypothesis so the final failure can explain itself.
-                if error.diagnostics and (rejected is None or error.diagnostics['inliers'] > rejected['inliers']):
-                    rejected = error.diagnostics
-                continue
-            if best is None or sum(pose['inliers']) > sum(best[0]['inliers']):
-                best = pose, pixels, points
-        if best:
-            pose, pixels, points = best
-            progress('validate_pose', sum(pose['inliers']), len(pose['inliers']), 'consistent background landmarks', 'Camera pose passed room, lens and background coverage checks')
-            write_json(output_path, {'pose': pose, 'imagePoints': pixels.tolist(), 'roomPoints': np.asarray(points).tolist(), 'referencesChecked': checked,
-                                     'triangulatedPoints': len(accepted)})
-            print(json.dumps({'cameraLocated': True, 'inliers': sum(pose['inliers']), 'referencesChecked': checked}), flush=True)
-            return
-    raise loc.LocalizationError('Static background could not validate a camera pose after additional feature matching. Keep the camera fixed, improve lighting and show more of this room before retrying.',
-                                'NO_MATCH', rejected)
+        static = None
+        if mask_path.is_file():
+            mask = np.asarray(Image.open(mask_path).convert('L')) > 127
+            x, y = np.rint(keypoints).astype(int).T
+            static = (x >= 0) & (y >= 0) & (x < mask.shape[1]) & (y < mask.shape[0])
+            static[static] = mask[y[static], x[static]]
+        return keypoints, matches, static
+
+    def solve_file(pixels, points):
+        return solve(pixels, points, folder, size, live_size)
+
+    def report(stage, completed, total, unit, activity):
+        progress(stage, completed, total, unit, activity)
+    result = search(query_pixels, names, references, features, verified, raw, manifest, size, live_size, solve_file, report, deadline, scale)
+    write_json(output_path, result)
+    print(json.dumps({'cameraLocated': True, 'inliers': sum(result['pose']['inliers']), 'referencesChecked': result['referencesChecked']}), flush=True)
 
 
 def main(arguments):
