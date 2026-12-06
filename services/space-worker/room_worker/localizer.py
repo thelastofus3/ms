@@ -40,8 +40,31 @@ THREADS = max(1, min(2, int(os.environ.get("ROOM_LOCALIZER_THREADS", "2"))))
 MAX_FRAME_BYTES = 2 * 1024 * 1024
 
 
+CODES = ("NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE",
+         "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR")
+WORKER_ERROR_MESSAGE = "Automatic alignment could not complete. Show more static room background and retry; use manual floor matching if its camera map is unavailable."
+
+
 class LocalizationError(RuntimeError):
-    """A safe, actionable error that may be shown to the camera owner."""
+    """A safe, actionable error that may be shown to the camera owner, with a contract failure code."""
+    def __init__(self, message, code="NO_MATCH", diagnostics=None):
+        super().__init__(message)
+        self.code = code if code in CODES else "WORKER_ERROR"
+        self.diagnostics = diagnostics
+
+
+def write_error(error):
+    """A child process reports its coded failure to run_command through ROOM_LOCALIZER_ERROR_PATH (never internal details)."""
+    target = os.environ.get("ROOM_LOCALIZER_ERROR_PATH")
+    if not target:
+        return
+    coded = isinstance(error, LocalizationError)
+    value = {"error": {"code": error.code if coded else "WORKER_ERROR", "message": str(error) if coded else None,
+                       "diagnostics": error.diagnostics if coded else None}}
+    path = Path(target)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value))
+    temporary.replace(path)
 
 
 def connect():
@@ -54,29 +77,29 @@ def attempt_directory(manifest_key, job_id, scratch=SCRATCH, original_key=None):
     if not match and original_key:
         match = re.fullmatch(r"outputs/([0-9a-fA-F-]{36})/([0-9a-fA-F-]{36})/[^/]+\.json", original_key)
     if not match:
-        raise LocalizationError("This room's original camera map cannot be identified. Reconstruct the room again or use manual floor matching.")
+        raise LocalizationError("This room's original camera map cannot be identified. Reconstruct the room again or use manual floor matching.", "MAP_UNAVAILABLE")
     try:
         room, attempt = str(uuid.UUID(match[1])), str(uuid.UUID(match[2]))
         if room != str(uuid.UUID(str(job_id))):
             raise ValueError("Wrong room")
     except ValueError as error:
-        raise LocalizationError("This room's saved camera map is inconsistent. Use manual floor matching or reconstruct it again.") from error
+        raise LocalizationError("This room's saved camera map is inconsistent. Use manual floor matching or reconstruct it again.", "MAP_UNAVAILABLE") from error
     scratch = Path(scratch).resolve()
     result = (scratch / room / attempt).resolve()
     if not result.is_relative_to(scratch):
-        raise LocalizationError("The room camera map is unavailable. Use manual floor matching.")
+        raise LocalizationError("The room camera map is unavailable. Use manual floor matching.", "MAP_UNAVAILABLE")
     return result
 
 
 def metric_geometry(camera, pose, manifest, live_size, inliers, reprojection_error):
     transform = np.asarray(manifest.get("worldFromReconstruction", []), dtype=float)
     if transform.size != 16 or not np.isfinite(transform).all():
-        raise LocalizationError("Save the room's scale and floor before aligning a camera.")
+        raise LocalizationError("Save the room's scale and floor before aligning a camera.", "MAP_UNAVAILABLE")
     transform = transform.reshape(4, 4, order="F")
     linear = transform[:3, :3]
     scale = math.sqrt(float(np.trace(linear.T @ linear)) / 3)
     if scale <= 1e-8 or not np.allclose(linear.T @ linear, np.eye(3) * scale * scale, rtol=1e-4, atol=1e-8) or np.linalg.det(linear) <= 0 or not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-8):
-        raise LocalizationError("The room scale and axes are invalid. Save its floor setup again.")
+        raise LocalizationError("The room scale and axes are invalid. Save its floor setup again.", "MAP_UNAVAILABLE")
     camera_from_map = np.asarray(pose.matrix(), dtype=float)
     rotation = camera_from_map[:, :3]
     center_map = -rotation.T @ camera_from_map[:, 3]
@@ -86,19 +109,19 @@ def metric_geometry(camera, pose, manifest, live_size, inliers, reprojection_err
     floor = float(navigation.get("floorY", 0))
     boundary = np.asarray(navigation.get("boundary", []), dtype=float)
     if not np.isfinite(center).all() or not .1 <= center[1] - floor <= 6 or boundary.ndim != 2 or boundary.shape[1:] != (2,) or len(boundary) < 3 or not np.isfinite(boundary).all():
-        raise LocalizationError("The camera pose is not plausible above this room's floor. Show more room background and try aligning again.")
+        raise LocalizationError("The camera pose is not plausible above this room's floor. Show more room background and try aligning again.", "AMBIGUOUS_POSE")
     if np.any(center[[0, 2]] < boundary.min(axis=0) - 3) or np.any(center[[0, 2]] > boundary.max(axis=0) + 3):
-        raise LocalizationError("The matched camera is too far outside this room. Point it at the reconstructed room and retry.")
+        raise LocalizationError("The matched camera is too far outside this room. Point it at the reconstructed room and retry.", "AMBIGUOUS_POSE")
     if not np.allclose(world_from_camera.T @ world_from_camera, np.eye(3), atol=1e-5) or abs(np.linalg.det(world_from_camera) - 1) > 1e-5:
-        raise LocalizationError("The camera orientation could not be validated. Show more room background and retry.")
+        raise LocalizationError("The camera orientation could not be validated. Show more room background and retry.", "AMBIGUOUS_POSE")
     if str(camera.model).split(".")[-1] != "SIMPLE_RADIAL":
-        raise LocalizationError("This camera lens model is unsupported. Use a normal camera view without a fisheye lens.")
+        raise LocalizationError("This camera lens model is unsupported. Use a normal camera view without a fisheye lens.", "INTRINSICS_MISSING")
     f, cx, cy, k1 = map(float, camera.params)
     if not all(math.isfinite(x) for x in (f, cx, cy, k1)) or not .2 * max(camera.width, camera.height) <= f <= 5 * max(camera.width, camera.height) or abs(k1) > 1:
-        raise LocalizationError("The camera lens could not be estimated reliably. Remove digital zoom, show a wider room view and retry.")
+        raise LocalizationError("The camera lens could not be estimated reliably. Remove digital zoom, show a wider room view and retry.", "INTRINSICS_MISSING")
     radius_squared = max((x - cx) ** 2 + (y - cy) ** 2 for x in (0, camera.width) for y in (0, camera.height)) / f ** 2
     if 1 + 3 * k1 * radius_squared < .15:
-        raise LocalizationError("The lens estimate is unstable near the image edges. Use a standard camera view and retry.")
+        raise LocalizationError("The lens estimate is unstable near the image edges. Use a standard camera view and retry.", "INTRINSICS_MISSING")
     sx, sy = live_size[0] / camera.width, live_size[1] / camera.height
     return {"center": dict(zip(("x", "y", "z"), map(float, center))),
             "worldFromCamera": world_from_camera.flatten().tolist(),
@@ -116,11 +139,11 @@ def floor_homography(geometry, floor_y, width, height):
     try:
         homography = np.linalg.inv(plane_to_pixels) @ np.diag([width, height, 1])
     except np.linalg.LinAlgError as error:
-        raise LocalizationError("The camera lies on an unstable floor plane. Check the room floor and retry.") from error
+        raise LocalizationError("The camera lies on an unstable floor plane. Check the room floor and retry.", "AMBIGUOUS_POSE") from error
     gauge = homography[2, 2] if abs(homography[2, 2]) > 1e-10 else np.max(np.abs(homography))
     homography /= gauge
     if not np.isfinite(homography).all() or abs(np.linalg.det(homography)) < 1e-12:
-        raise LocalizationError("The camera floor projection is unstable. Check the room floor and retry.")
+        raise LocalizationError("The camera floor projection is unstable. Check the room floor and retry.", "AMBIGUOUS_POSE")
     return homography.flatten().tolist()
 
 
@@ -133,6 +156,9 @@ class AlignmentLease:
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
         self.last_progress = 0.
+        # Per-stage durations in ms; a stage entered again (early pose checks) accumulates. Dict order = first entry order.
+        self.timings = {"queued": max(0, int((600 - remaining) * 1000))}
+        self.current = None
 
     def __enter__(self):
         self.thread.start()
@@ -144,9 +170,9 @@ class AlignmentLease:
 
     def check(self):
         if time.monotonic() >= self.deadline:
-            raise LocalizationError("Automatic alignment timed out after ten minutes. Show more of the room background and retry.")
+            raise LocalizationError("Automatic alignment timed out after ten minutes. Show more of the room background and retry.", "WORKER_TIMEOUT")
         if self.stopped.is_set():
-            raise LocalizationError("Camera alignment was cancelled, or the room setup changed. Retry against the current saved room.")
+            raise LocalizationError("Camera alignment was cancelled, or the room setup changed. Retry against the current saved room.", "CANCELLED")
 
     def heartbeat(self):
         while not self.done.is_set():
@@ -163,13 +189,23 @@ class AlignmentLease:
                 return
             self.done.wait(15)
 
+    def close(self):
+        if self.current:
+            name, started = self.current
+            self.timings[name] = self.timings.get(name, 0) + int(round((time.monotonic() - started) * 1000))
+            self.current = None
+        return dict(self.timings)
+
     def stage(self, name):
         self.check()
+        self.close()
+        self.current = (name, time.monotonic())
         now = int(time.time() * 1000)
         with connect() as db:
-            updated = db.execute("""UPDATE room_camera_alignments SET stage=%s,progress=%s,updated_at=now()
+            updated = db.execute("""UPDATE room_camera_alignments SET stage=%s,progress=%s,timings=%s,updated_at=now()
                 WHERE id=%s AND lease_token=%s AND state='RUNNING' AND lease_until>now()
-                AND created_at>now()-interval '10 minutes' RETURNING id""", (name, Jsonb({"startedAt": now, "updatedAt": now}), self.job["id"], self.job["lease_token"])).fetchone()
+                AND created_at>now()-interval '10 minutes' RETURNING id""", (name, Jsonb({"startedAt": now, "updatedAt": now}), Jsonb(self.timings),
+                                                                             self.job["id"], self.job["lease_token"])).fetchone()
         if not updated:
             self.stopped.set()
             self.check()
@@ -192,12 +228,26 @@ class AlignmentLease:
             self.check()
 
 
+def child_error(path):
+    """The coded failure a localizer child process wrote, or None (COLMAP and crashed children write nothing)."""
+    try:
+        error = json.loads(path.read_text())["error"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(error, dict) or error.get("code") not in CODES:
+        return None
+    message = error.get("message") if isinstance(error.get("message"), str) else None
+    return error["code"], message, error.get("diagnostics") if isinstance(error.get("diagnostics"), dict) else None
+
+
 def run_command(command, directory, lease, timeout, error, progress_path=None):
     lease.check()
     limit = min(lease.deadline, time.monotonic() + timeout)
     package_root = str(Path(__file__).resolve().parent.parent)
+    error_path = directory / "private-error.json"
+    error_path.unlink(missing_ok=True)
     environment = {**os.environ, "OMP_NUM_THREADS": str(THREADS), "OPENBLAS_NUM_THREADS": str(THREADS), "QT_QPA_PLATFORM": "offscreen",
-                   "PYTHONPATH": package_root + os.pathsep + os.environ.get("PYTHONPATH", "")}
+                   "PYTHONPATH": package_root + os.pathsep + os.environ.get("PYTHONPATH", ""), "ROOM_LOCALIZER_ERROR_PATH": str(error_path)}
     with (directory / "private-command.log").open("ab") as output:
         process = subprocess.Popen([str(value) for value in command], cwd=directory, env=environment,
                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
@@ -207,7 +257,7 @@ def run_command(command, directory, lease, timeout, error, progress_path=None):
             while process.poll() is None:
                 lease.check()
                 if time.monotonic() >= limit:
-                    raise LocalizationError(error)
+                    raise LocalizationError(error, "WORKER_TIMEOUT")
                 if progress_path and progress_path.is_file():
                     try:
                         progress = json.loads(progress_path.read_text())
@@ -225,7 +275,10 @@ def run_command(command, directory, lease, timeout, error, progress_path=None):
                 tail = (directory / "private-command.log").read_bytes()[-600:].decode(errors="replace").strip().splitlines()
                 LOGGER.warning("Camera localization subprocess %s exited with code %s: %s", Path(str(command[0])).name, process.returncode,
                                tail[-1] if tail else "no output")
-                raise LocalizationError(error)
+                coded = child_error(error_path)
+                if coded and coded[0] != "WORKER_ERROR":
+                    raise LocalizationError(coded[1] or error, coded[0], coded[2])
+                raise LocalizationError(error, "WORKER_ERROR")
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -252,7 +305,7 @@ def copy_reference_database(source_db, database, lease):
             lease.check()
             shutil.copyfile(path, source_path if path == source_db else Path(str(source_path) + "-wal"))
         if any(not path.exists() or (path.stat().st_size, path.stat().st_mtime_ns) != (size, modified) for path, size, modified in signatures):
-            raise LocalizationError("The room reference database changed while loading. Wait for reconstruction to finish and retry.")
+            raise LocalizationError("The room reference database changed while loading. Wait for reconstruction to finish and retry.", "MAP_UNAVAILABLE")
     uri = f"file:{source_path.as_posix()}?mode=ro&immutable=1" if immutable else str(source_path)
     started = time.monotonic()
     smallest_remaining, last_advance = float("inf"), started
@@ -261,11 +314,11 @@ def copy_reference_database(source_db, database, lease):
         lease.check()
         # Python 3.10 does not expose all SQLite result-code names.
         if status not in (0, 101, 5, 6):  # OK, DONE, BUSY, LOCKED
-            raise LocalizationError("The room reference database cannot be read. Retry automatic alignment.")
+            raise LocalizationError("The room reference database cannot be read. Retry automatic alignment.", "MAP_UNAVAILABLE")
         if remaining < smallest_remaining:
             smallest_remaining, last_advance = remaining, time.monotonic()
         if time.monotonic() - last_advance > 10 or time.monotonic() - started > 60:
-            raise LocalizationError("Loading room references stalled. Retry alignment after checking room storage.")
+            raise LocalizationError("Loading room references stalled. Retry alignment after checking room storage.", "MAP_UNAVAILABLE")
         if total:
             lease.progress(total - remaining, total, "database pages", "Loading room reference database", force=status == 101)
     with sqlite3.connect(uri, uri=immutable) as source, sqlite3.connect(database) as target:
@@ -276,7 +329,7 @@ def copy_reference(attempt, temporary, lease):
     dataset = attempt / "dataset"
     source_db, source_model = dataset / "colmap/database.db", dataset / "colmap/sparse/0"
     if not source_db.is_file() or not all((source_model / name).is_file() for name in ("cameras.bin", "images.bin", "points3D.bin")):
-        raise LocalizationError("The original room camera map is no longer available. Use manual floor matching, or reconstruct the room again.")
+        raise LocalizationError("The original room camera map is no longer available. Use manual floor matching, or reconstruct the room again.", "MAP_UNAVAILABLE")
     database, model = temporary / "database.db", temporary / "reference"
     copy_reference_database(source_db, database, lease)
     model.mkdir()
@@ -285,11 +338,11 @@ def copy_reference(attempt, temporary, lease):
         shutil.copyfile(source_model / name, model / name)
     reconstruction = pycolmap.Reconstruction(str(model))
     if len(reconstruction.images) < 3 or len(reconstruction.points3D) < 100:
-        raise LocalizationError("This room does not retain enough stable background features. Use manual floor matching or a better room capture.")
+        raise LocalizationError("This room does not retain enough stable background features. Use manual floor matching or a better room capture.", "MAP_UNAVAILABLE")
     with sqlite3.connect(database) as db:
         images = {row[1]: row[0] for row in db.execute("SELECT image_id,name FROM images")}
     if any(images.get(image.name) != image.image_id for image in reconstruction.images.values()):
-        raise LocalizationError("The saved room feature database and camera map disagree. Use manual matching or reconstruct the room again.")
+        raise LocalizationError("The saved room feature database and camera map disagree. Use manual matching or reconstruct the room again.", "MAP_UNAVAILABLE")
     return database, reconstruction
 
 
@@ -299,11 +352,11 @@ def correspondences(database, reconstruction, query_name, *, table='two_view_geo
     with sqlite3.connect(database) as db:
         row = db.execute("SELECT image_id FROM images WHERE name=?", (query_name,)).fetchone()
         if not row:
-            raise LocalizationError("No useful camera features were extracted. Include textured room walls or furniture and retry.")
+            raise LocalizationError("No useful camera features were extracted. Include textured room walls or furniture and retry.", "NO_MATCH")
         query_id = row[0]
         row = db.execute("SELECT rows,cols,data FROM keypoints WHERE image_id=?", (query_id,)).fetchone()
         if not row or row[0] < 30:
-            raise LocalizationError("Too few camera background features are visible. Show more textured room surfaces and retry.")
+            raise LocalizationError("Too few camera background features are visible. Show more textured room surfaces and retry.", "NO_MATCH")
         keypoints = np.frombuffer(row[2], np.float32).reshape(row[0], row[1])[:, :2].astype(float)
         votes = collections.defaultdict(collections.Counter)
         for reference in reconstruction.images.values():
@@ -333,7 +386,7 @@ def correspondences(database, reconstruction, query_name, *, table='two_view_geo
         image_points.append(keypoints[query_index])
         room_points.append(reconstruction.points3D[point_id].xyz)
     if len(image_points) < minimum:
-        raise LocalizationError(f"This camera view matched only {len(image_points)} reconstructed background landmarks; at least 30 are needed. Leave the camera fixed, step out of its view, show the same static walls or furniture as the room capture, and retry.")
+        raise LocalizationError(f"This camera view matched only {len(image_points)} reconstructed background landmarks; at least 30 are needed. Leave the camera fixed, step out of its view, show the same static walls or furniture as the room capture, and retry.", "NO_MATCH", {"matches": len(image_points)})
     return np.asarray(image_points).reshape(-1, 2), np.asarray(room_points).reshape(-1, 3)
 
 
@@ -354,7 +407,8 @@ def solve_pose(input_path, output_path):
     refinement.max_num_iterations = 80
     result = pycolmap.estimate_and_refine_absolute_pose(data["image_points"], data["room_points"], camera, estimation, refinement)
     if result is None:
-        raise LocalizationError("The room matches did not produce a camera pose. Show a wider static room view and retry.")
+        raise LocalizationError("The room matches did not produce a camera pose. Show a wider static room view and retry.", "NO_MATCH",
+                                {"matches": len(data["image_points"])})
     pose = result["cam_from_world"]
     inliers = np.asarray(result["inlier_mask"], dtype=bool)
     image_points, room_points = np.asarray(data["image_points"], dtype=float), np.asarray(data["room_points"], dtype=float)
@@ -390,7 +444,7 @@ def solve_pose(input_path, output_path):
         camera.params = first[1]
         depth, error = reprojection()
     if np.any(depth[inliers] <= 0):
-        raise LocalizationError("The matched room features fall behind the camera. Try a clearer room view.")
+        raise LocalizationError("The matched room features fall behind the camera. Try a clearer room view.", "AMBIGUOUS_POSE")
     errors = error[inliers]
     output = {"pose": np.asarray(pose.matrix()).tolist(), "params": camera.params.tolist(),
               "inliers": inliers.tolist(), "errors": errors.tolist()}
@@ -433,12 +487,26 @@ def rank_reference_names(database, reconstruction, query_name):
         return fallback
 
 
-def validated_registration(result, image_points, manifest, size, live_size, strong=False):
+def overlay_points(result, image_points, room_points, mask, size, limit=150):
+    """At most `limit` evenly subsampled inliers as [u, v, uProjected, vProjected], normalised to the image (2D control overlay)."""
+    if room_points is None or len(room_points) != len(mask) or not mask.any():
+        return []
+    indices = np.flatnonzero(mask)
+    indices = indices[np.unique(np.linspace(0, len(indices) - 1, min(limit, len(indices))).round().astype(int))]
+    matrix = np.asarray(result["pose"], dtype=float)
+    camera = pycolmap.Camera(model="SIMPLE_RADIAL", width=size[0], height=size[1], params=result["params"])
+    with np.errstate(all="ignore"):
+        projected = np.asarray(camera.img_from_cam(np.asarray(room_points, dtype=float)[indices] @ matrix[:, :3].T + matrix[:, 3]), dtype=float).reshape(-1, 2)
+    rows = np.column_stack((np.asarray(image_points, dtype=float)[indices], projected)) / [size[0], size[1], size[0], size[1]]
+    return [[round(float(value), 4) for value in row] for row in rows if np.isfinite(row).all()]
+
+
+def validated_registration(result, image_points, manifest, size, live_size, strong=False, method="sift_pnp", room_points=None, references_checked=None):
     """Apply identical spatial/metric gates to early and full-search poses.
 
     Early exit needs substantially stronger support than a final best-effort
     result. A small repeated patch never becomes acceptable just by matching
-    many descriptors.
+    many descriptors. Rejections carry the hypothesis' numbers in LocalizationError.diagnostics.
     """
     width, height = size
     scaling = max(live_size[0] / width, live_size[1] / height)
@@ -446,28 +514,41 @@ def validated_registration(result, image_points, manifest, size, live_size, stro
     errors = np.asarray(result["errors"], dtype=float)
     count = int(mask.sum())
     rms = float(np.sqrt(np.mean(errors ** 2))) * scaling if count else float("inf")
+    diagnostics = {"method": method, "inliers": count, "matches": len(mask), "inlierRatio": round(count / len(mask), 4) if len(mask) else 0.,
+                   "reprojectionRmsePx": round(rms, 3) if math.isfinite(rms) else None, "referencesChecked": references_checked,
+                   "intrinsicsSource": "self_fitted"}
     minimum_count, minimum_ratio, maximum_rms = (100, .35, 3.) if strong else (30, .2, 5.)
     if count < minimum_count or count / len(mask) < minimum_ratio or not math.isfinite(rms) or rms > maximum_rms:
-        raise LocalizationError("Too few consistent room matches validate this camera. Include more static background, improve lighting and retry.")
+        raise LocalizationError("Too few consistent room matches validate this camera. Include more static background, improve lighting and retry.",
+                                "INSUFFICIENT_INLIERS", diagnostics)
     normalized = image_points[mask] / [width, height]
     # Four occupied cells alone are insufficient; evidence needs a broad 2D
     # span and covariance, not a narrow foreground object or repeated strip.
     covariance = np.linalg.eigvalsh(np.cov(normalized.T))
     cells = {tuple(np.minimum(3, np.floor(point * 4)).astype(int)) for point in normalized}
+    diagnostics["coverage"] = {"spanX": round(float(np.ptp(normalized[:, 0])), 4), "spanY": round(float(np.ptp(normalized[:, 1])), 4), "cells": len(cells)}
     if np.ptp(normalized[:, 0]) < .2 or np.ptp(normalized[:, 1]) < .15 or len(cells) < 4 or covariance[0] < .002:
-        raise LocalizationError("Room matches cover too small an image area. Show more walls or furniture across the camera frame and retry.")
+        raise LocalizationError("Room matches cover too small an image area. Show more walls or furniture across the camera frame and retry.",
+                                "AMBIGUOUS_POSE", diagnostics)
     matrix = np.asarray(result["pose"], dtype=float)
     pose = pycolmap.Rigid3d(pycolmap.Rotation3d(matrix[:, :3]), matrix[:, 3])
     camera = pycolmap.Camera(model="SIMPLE_RADIAL", width=width, height=height, params=result["params"])
-    geometry = metric_geometry(camera, pose, manifest, live_size, count, rms)
-    return {"geometry": geometry, "homography": floor_homography(geometry, float(manifest["navigation"]["floorY"]), *live_size),
-            "points": [], "fitErrorMeters": 0.}
+    try:
+        geometry = metric_geometry(camera, pose, manifest, live_size, count, rms)
+        homography = floor_homography(geometry, float(manifest["navigation"]["floorY"]), *live_size)
+    except LocalizationError as error:
+        error.diagnostics = diagnostics
+        raise
+    geometry.update(method=method, inlierRatio=diagnostics["inlierRatio"], intrinsicsSource="self_fitted",
+                    localizedAt=dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    diagnostics["overlay"] = overlay_points(result, image_points, room_points, mask, size)
+    return {"geometry": geometry, "homography": homography, "points": [], "fitErrorMeters": 0., "diagnostics": diagnostics}
 
 
-def estimate_registration(database, reconstruction, query_name, manifest, size, live_size, temporary, lease, timeout=75, strong=False):
+def estimate_registration(database, reconstruction, query_name, manifest, size, live_size, temporary, lease, timeout=75, strong=False, checked=None):
     image_points, room_points = correspondences(database, reconstruction, query_name)
     if strong and len(image_points) < 100:
-        raise LocalizationError("More room matches are needed before early camera validation.")
+        raise LocalizationError("More room matches are needed before early camera validation.", "NO_MATCH")
     lease.stage("estimate_pose")
     width, height = size
     focal = float(np.median([camera.calibration_matrix()[0, 0] / max(camera.width, camera.height)
@@ -479,7 +560,7 @@ def estimate_registration(database, reconstruction, query_name, manifest, size, 
                 temporary, lease, timeout, "The camera pose could not be estimated reliably. Show a wider room view and retry.")
     lease.stage("validate_pose")
     result = json.loads((temporary / "pose-result.json").read_text())
-    return validated_registration(result, image_points, manifest, size, live_size, strong=strong)
+    return validated_registration(result, image_points, manifest, size, live_size, strong=strong, room_points=room_points, references_checked=checked)
 
 
 def register_image(attempt, image_path, manifest, live_size, temporary, lease):
@@ -488,9 +569,9 @@ def register_image(attempt, image_path, manifest, live_size, temporary, lease):
     with Image.open(image_path) as frame:
         width, height = frame.size
         if frame.format != "JPEG" or max(width, height) > 1280 or min(width, height) < 32:
-            raise LocalizationError("Submit a valid camera JPEG up to 1280 pixels per side.")
+            raise LocalizationError("Submit a valid camera JPEG up to 1280 pixels per side.", "INVALID_FRAME")
         if abs(width / height - live_size[0] / live_size[1]) > 2 / height:
-            raise LocalizationError("The camera frame crop changed. Restart the camera and align its current full frame.")
+            raise LocalizationError("The camera frame crop changed. Restart the camera and align its current full frame.", "INVALID_FRAME")
         frame.load()
     query_name = "alignment-query.jpg"
     images = temporary / "images"
@@ -499,7 +580,7 @@ def register_image(attempt, image_path, manifest, live_size, temporary, lease):
     (temporary / "query-list.txt").write_text(query_name + "\n")
     reference_names = [image.name for image in reconstruction.images.values()]
     if any(re.search(r"\s", name) for name in reference_names):
-        raise LocalizationError("The room feature names cannot be matched automatically. Use manual floor matching.")
+        raise LocalizationError("The room feature names cannot be matched automatically. Use manual floor matching.", "MAP_UNAVAILABLE")
     lease.stage("extract_features")
     run_command(["colmap", "feature_extractor", "--database_path", database, "--image_path", images,
                  "--image_list_path", temporary / "query-list.txt", "--ImageReader.camera_model", "SIMPLE_RADIAL",
@@ -517,7 +598,7 @@ def register_image(attempt, image_path, manifest, live_size, temporary, lease):
     # Check after 4, 16, 48, 112, 240, ... views: a useful early opportunity,
     # without launching the CPU pose solver after every small batch. Failed
     # attempts share the matching deadline and each gets at most 15 seconds.
-    next_pose_check = 4
+    next_pose_check, checked = 4, 0
     lease.progress(0, len(reference_names), "reference views checked", "Comparing camera background with room viewpoints", force=True)
     # A small initial batch can already contain the nearest useful views.
     # Follow it with the rest of the first 16, then unchanged 16-view batches.
@@ -545,7 +626,7 @@ def register_image(attempt, image_path, manifest, live_size, temporary, lease):
             if match_deadline - time.monotonic() >= 35:
                 try:
                     result = estimate_registration(database, reconstruction, query_name, manifest, (width, height), live_size,
-                                                   temporary, lease, timeout=15, strong=True)
+                                                   temporary, lease, timeout=15, strong=True, checked=checked)
                 except LocalizationError:
                     # Cancellation/expiry must still stop promptly. A failed
                     # geometric hypothesis simply needs additional room views.
@@ -558,8 +639,8 @@ def register_image(attempt, image_path, manifest, live_size, temporary, lease):
                                    "Sufficient room matches validated the camera; remaining views were not needed", force=True)
                     return result
     try:
-        return estimate_registration(database, reconstruction, query_name, manifest, (width, height), live_size, temporary, lease)
-    except LocalizationError:
+        return estimate_registration(database, reconstruction, query_name, manifest, (width, height), live_size, temporary, lease, checked=checked)
+    except LocalizationError as classic:
         lease.check()
         # A webcam and a capture phone can see the same room yet share too few
         # classic SIFT corners. Recover additional independent static 3D points
@@ -569,14 +650,22 @@ def register_image(attempt, image_path, manifest, live_size, temporary, lease):
                   'database': str(database), 'query': str(images / query_name), 'queryName': query_name,
                   'manifest': manifest, 'size': [width, height], 'liveSize': list(live_size)}
         (temporary / 'learned-input.json').write_text(json.dumps(config))
-        run_command([sys.executable, '-m', 'room_worker.learned_localizer', temporary / 'learned-input.json',
-                     temporary / 'learned-result.json', temporary / 'learned-progress.json'],
-                    temporary, lease, min(450, max(1, lease.deadline-time.monotonic())),
-                    'Additional room background matching could not validate this camera. Keep the camera fixed, improve lighting and retry with more static background.',
-                    progress_path=temporary / 'learned-progress.json')
+        try:
+            run_command([sys.executable, '-m', 'room_worker.learned_localizer', temporary / 'learned-input.json',
+                         temporary / 'learned-result.json', temporary / 'learned-progress.json'],
+                        temporary, lease, min(450, max(1, lease.deadline-time.monotonic())),
+                        'Additional room background matching could not validate this camera. Keep the camera fixed, improve lighting and retry with more static background.',
+                        progress_path=temporary / 'learned-progress.json')
+        except LocalizationError as learned:
+            # The panel explains a rejection with the best numbers either matcher reached.
+            if not learned.diagnostics or classic.diagnostics and (classic.diagnostics.get('inliers') or 0) > (learned.diagnostics.get('inliers') or 0):
+                learned.diagnostics = classic.diagnostics or learned.diagnostics
+            raise
         result = json.loads((temporary / 'learned-result.json').read_text())
         lease.stage('validate_pose')
-        return validated_registration(result['pose'], np.asarray(result['imagePoints']), manifest, (width, height), live_size)
+        return validated_registration(result['pose'], np.asarray(result['imagePoints']), manifest, (width, height), live_size, method='aliked_lightglue_pnp',
+                                      room_points=np.asarray(result['roomPoints']) if 'roomPoints' in result else None,
+                                      references_checked=result.get('referencesChecked'))
 
 
 def storage_client():
@@ -590,12 +679,12 @@ def read_private(storage, key, limit):
     response = storage.get_object(Bucket=BUCKET, Key=key)
     try:
         if response.get("ContentLength", limit + 1) > limit:
-            raise LocalizationError("The submitted alignment frame is too large. Restart the camera and retry.")
+            raise LocalizationError("The submitted alignment frame is too large. Restart the camera and retry.", "INVALID_FRAME")
         value = response["Body"].read(limit + 1)
     finally:
         response["Body"].close()
     if len(value) > limit:
-        raise LocalizationError("The submitted alignment frame is too large. Restart the camera and retry.")
+        raise LocalizationError("The submitted alignment frame is too large. Restart the camera and retry.", "INVALID_FRAME")
     return value
 
 
@@ -613,6 +702,7 @@ def expire_and_clean(storage):
         db.execute("""UPDATE room_camera_alignments SET state='FAILED',stage='failed',
             error=CASE WHEN created_at<=now()-interval '10 minutes' THEN 'Automatic alignment expired after ten minutes. Retry with a wider room view.'
             ELSE 'The camera alignment worker was interrupted. Retry automatic alignment.' END,
+            error_code=CASE WHEN created_at<=now()-interval '10 minutes' THEN 'WORKER_TIMEOUT' ELSE 'WORKER_ERROR' END,
             lease_token=NULL,lease_until=NULL,result=NULL,updated_at=now()
             WHERE (state IN ('QUEUED','RUNNING','READY') AND created_at<=now()-interval '10 minutes')
                OR (state='RUNNING' AND (lease_until IS NULL OR lease_until<=now()))""")
@@ -641,10 +731,12 @@ def process_alignment(storage, job, lease):
         version = db.execute("SELECT version,ready,manifest_key FROM room_versions WHERE job_id=%s ORDER BY version DESC LIMIT 1", (job["job_id"],)).fetchone()
         original = db.execute("SELECT manifest_key FROM room_versions WHERE job_id=%s AND version=1", (job["job_id"],)).fetchone()
     if not version or not version["ready"] or version["version"] != job["scene_version"] or version["manifest_key"] != job["manifest_key"]:
-        raise LocalizationError("The saved room setup changed. Open the current room and align the camera again.")
+        raise LocalizationError("The saved room setup changed. Open the current room and align the camera again.", "SCENE_MISMATCH")
     manifest = json.loads(read_private(storage, job["manifest_key"], 1024 * 1024))
-    if not manifest.get("ready") or manifest.get("version") != job["scene_version"] or manifest.get("units") != "meters":
-        raise LocalizationError("Save the room scale, floor and walking area before aligning its camera.")
+    if manifest.get("version") != job["scene_version"]:
+        raise LocalizationError("The saved room setup changed. Open the current room and align the camera again.", "SCENE_MISMATCH")
+    if not manifest.get("ready") or manifest.get("units") != "meters":
+        raise LocalizationError("Save the room scale, floor and walking area before aligning its camera.", "MAP_UNAVAILABLE")
     attempt = attempt_directory(job["manifest_key"], job["job_id"], original_key=original["manifest_key"] if original else None)
     image = read_private(storage, job["frame_key"], MAX_FRAME_BYTES)
     with tempfile.TemporaryDirectory(prefix="room-camera-alignment-") as temporary:
@@ -653,23 +745,31 @@ def process_alignment(storage, job, lease):
         image_path.write_bytes(image)
         result = register_image(attempt, image_path, manifest, (job["image_width"], job["image_height"]), temporary, lease)
     lease.check()
+    diagnostics = result.pop("diagnostics", None)
+    timings = lease.close()
     with connect() as db:
-        updated = db.execute("""UPDATE room_camera_alignments a SET state='READY',stage='complete',result=%s,
-            error=NULL,lease_token=NULL,lease_until=NULL,updated_at=now()
+        updated = db.execute("""UPDATE room_camera_alignments a SET state='READY',stage='complete',result=%s,diagnostics=%s,timings=%s,
+            error=NULL,error_code=NULL,lease_token=NULL,lease_until=NULL,updated_at=now()
             WHERE a.id=%s AND a.lease_token=%s AND a.state='RUNNING' AND a.lease_until>now()
             AND a.created_at>now()-interval '10 minutes'
             AND EXISTS (SELECT 1 FROM room_versions v WHERE v.job_id=a.job_id AND v.version=a.scene_version AND v.ready
                 AND v.manifest_key=a.manifest_key AND v.version=(SELECT max(version) FROM room_versions WHERE job_id=a.job_id))
-            RETURNING a.id""", (Jsonb(result), job["id"], job["lease_token"])).fetchone()
+            RETURNING a.id""", (Jsonb(result), Jsonb(diagnostics), Jsonb(timings), job["id"], job["lease_token"])).fetchone()
+        current = None if updated else db.execute("""SELECT 1 FROM room_versions v WHERE v.job_id=%s AND v.version=%s AND v.ready AND v.manifest_key=%s
+            AND v.version=(SELECT max(version) FROM room_versions WHERE job_id=v.job_id)""", (job["job_id"], job["scene_version"], job["manifest_key"])).fetchone()
     if not updated:
-        raise LocalizationError("Alignment was cancelled or the room changed before the result was saved. Retry using the current room.")
+        # Only a changed room version proves a scene mismatch; anything else means the lease was lost or cancelled.
+        raise LocalizationError("Alignment was cancelled or the room changed before the result was saved. Retry using the current room.",
+                                "CANCELLED" if current else "SCENE_MISMATCH", diagnostics)
 
 
-def fail(job, message):
+def fail(job, code, message, diagnostics=None, timings=None):
     with connect() as db:
-        db.execute("""UPDATE room_camera_alignments SET state='FAILED',stage='failed',error=%s,result=NULL,
-            lease_token=NULL,lease_until=NULL,updated_at=now()
-            WHERE id=%s AND lease_token=%s AND state='RUNNING'""", (message[:1000], job["id"], job["lease_token"]))
+        db.execute("""UPDATE room_camera_alignments SET state='FAILED',stage='failed',error=%s,error_code=%s,diagnostics=%s,
+            timings=COALESCE(%s,timings),result=NULL,lease_token=NULL,lease_until=NULL,updated_at=now()
+            WHERE id=%s AND lease_token=%s AND state='RUNNING'""",
+            (message[:1000], code if code in CODES else "WORKER_ERROR", Jsonb(diagnostics) if diagnostics else None,
+             Jsonb(timings) if timings is not None else None, job["id"], job["lease_token"]))
 
 
 def main():
@@ -679,25 +779,27 @@ def main():
     storage = storage_client()
     LOGGER.info("CPU camera localizer ready (%s threads)", THREADS)
     while True:
-        job = None
+        job = lease = None
         try:
             expire_and_clean(storage)
             job = claim()
             if job is None:
                 time.sleep(3)
                 continue
-            with AlignmentLease(job) as lease:
+            lease = AlignmentLease(job)
+            with lease:
                 process_alignment(storage, job, lease)
             LOGGER.info("Camera alignment completed")
         except Exception as error:
-            if isinstance(error, LocalizationError):
-                LOGGER.warning("Camera alignment stopped: %s", error)
+            coded = isinstance(error, LocalizationError)
+            if coded:
+                LOGGER.warning("Camera alignment stopped (%s): %s", error.code, error)
             else:
                 LOGGER.warning("Camera alignment stopped (%s)", type(error).__name__)
             if job:
-                message = str(error) if isinstance(error, LocalizationError) else "Automatic alignment could not complete. Show more static room background and retry; use manual floor matching if its camera map is unavailable."
                 try:
-                    fail(job, message)
+                    fail(job, error.code if coded else "WORKER_ERROR", str(error) if coded else WORKER_ERROR_MESSAGE,
+                         error.diagnostics if coded else None, lease.close() if lease else None)
                 except Exception:
                     LOGGER.warning("Alignment failure will be recovered after its lease expires")
             time.sleep(3)
@@ -708,6 +810,10 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--solve-pose":
-        solve_pose(sys.argv[2], sys.argv[3])
+        try:
+            solve_pose(sys.argv[2], sys.argv[3])
+        except Exception as failure:
+            write_error(failure)
+            raise
     else:
         main()

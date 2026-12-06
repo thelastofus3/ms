@@ -88,7 +88,7 @@ def triangulate_track(observations, deadline):
     best = None
     for angle, baseline, a, b in separated_pairs(observations)[:96]:
         if time.monotonic() >= deadline:
-            raise loc.LocalizationError('Additional room matching timed out. Show more static room background and retry.')
+            raise loc.LocalizationError('Additional room matching timed out. Show more static room background and retry.', 'WORKER_TIMEOUT')
         point = pair_point(observations[a], observations[b])
         if point is None:
             continue
@@ -251,21 +251,21 @@ def run(config_path, output_path, progress_path):
         except loc.LocalizationError:
             pools.append((np.empty((0, 2)), np.empty((0, 3))))
     verified, raw = pools
-    checked = 0
+    checked, rejected = 0, None
     while checked < len(names):
         if time.monotonic() >= deadline:
-            raise loc.LocalizationError('Additional camera matching timed out. Retry with more static room background.')
+            raise loc.LocalizationError('Additional camera matching timed out. Retry with more static room background.', 'WORKER_TIMEOUT', rejected)
         name = names[checked]
         image = images[name]
         camera = model.cameras[image.camera_id]
         path = (root/name).resolve()
         if not path.is_relative_to(root) or not path.is_file():
-            raise loc.LocalizationError('The room source images are unavailable. Reconstruct the room or use floor matching.')
+            raise loc.LocalizationError('The room source images are unavailable. Reconstruct the room or use floor matching.', 'MAP_UNAVAILABLE')
         with torch.inference_mode():
             features = extractor.extract(load_image(path), resize=1024)
             matches = matcher({'image0': query, 'image1': features})['matches'][0].numpy()
         if not np.allclose(features['image_size'][0].numpy(), [camera.width, camera.height], atol=1):
-            raise loc.LocalizationError('Room source image dimensions disagree with its camera map.')
+            raise loc.LocalizationError('Room source image dimensions disagree with its camera map.', 'MAP_UNAVAILABLE')
         keypoints = features['keypoints'][0].numpy()
         mask_path = masks/Path(name).with_suffix('.png')
         mask = np.asarray(Image.open(mask_path).convert('L')) > 127 if mask_path.is_file() else None
@@ -305,24 +305,33 @@ def run(config_path, output_path, progress_path):
             if pose is None:
                 continue
             try:
-                loc.validated_registration(pose, pixels, manifest, size, live_size)
-            except loc.LocalizationError:
+                loc.validated_registration(pose, pixels, manifest, size, live_size, method='aliked_lightglue_pnp', references_checked=checked)
+            except loc.LocalizationError as error:
+                # Keep the strongest rejected hypothesis so the final failure can explain itself.
+                if error.diagnostics and (rejected is None or error.diagnostics['inliers'] > rejected['inliers']):
+                    rejected = error.diagnostics
                 continue
             if best is None or sum(pose['inliers']) > sum(best[0]['inliers']):
-                best = pose, pixels
+                best = pose, pixels, points
         if best:
-            pose, pixels = best
+            pose, pixels, points = best
             progress('validate_pose', sum(pose['inliers']), len(pose['inliers']), 'consistent background landmarks', 'Camera pose passed room, lens and background coverage checks')
-            write_json(output_path, {'pose': pose, 'imagePoints': pixels.tolist(), 'referencesChecked': checked,
+            write_json(output_path, {'pose': pose, 'imagePoints': pixels.tolist(), 'roomPoints': np.asarray(points).tolist(), 'referencesChecked': checked,
                                      'triangulatedPoints': len(accepted)})
             print(json.dumps({'cameraLocated': True, 'inliers': sum(pose['inliers']), 'referencesChecked': checked}), flush=True)
             return
-    raise loc.LocalizationError('Static background could not validate a camera pose after additional feature matching. Keep the camera fixed, improve lighting and show more of this room before retrying.')
+    raise loc.LocalizationError('Static background could not validate a camera pose after additional feature matching. Keep the camera fixed, improve lighting and show more of this room before retrying.',
+                                'NO_MATCH', rejected)
+
+
+def main(arguments):
+    try:
+        run(*(Path(value) for value in arguments[:3]))
+    except Exception as error:
+        print(f"Learned camera localization stopped: {type(error).__name__}: {error}", file=sys.stderr)
+        loc.write_error(error)
+        sys.exit(1)
 
 
 if __name__ == '__main__':
-    try:
-        run(*(Path(value) for value in sys.argv[1:4]))
-    except Exception as error:
-        print(f"Learned camera localization stopped: {type(error).__name__}: {error}", file=sys.stderr)
-        sys.exit(1)
+    main(sys.argv[1:4])
