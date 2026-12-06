@@ -1,0 +1,197 @@
+# LHC Digital Twin API v1 as delivered by the LHC side (LHC-Digital-Twin-v1.zip, docs/digital-twin/openapi.yaml); content below unchanged.
+# Shared integration contract of both projects (see the joint contract v1). LHC owns it: do not edit here, replace it with their next version.
+openapi: 3.1.0
+info:
+  title: LHC Digital Twin
+  version: 1.0.0
+  description: Read-only snapshot MVP. WebRTC session creation is disabled.
+servers:
+  - url: /api/digital-twin/v1
+security:
+  - integration: []
+paths:
+  /rooms:
+    get:
+      summary: Available rooms (rooms:read)
+      responses:
+        '200':
+          description: Rooms with at least one approved device
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, rooms]
+                properties:
+                  schema_version: {const: 1}
+                  rooms:
+                    type: array
+                    items:
+                      type: object
+                      required: [room_id, name]
+                      properties:
+                        room_id: {type: string}
+                        name: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /rooms/{room_id}/cameras:
+    parameters:
+      - {$ref: '#/components/parameters/Room'}
+    get:
+      summary: Authorized devices (cameras:read)
+      parameters:
+        - {name: status, in: query, schema: {enum: [online]}}
+      responses:
+        '200':
+          description: Device states
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, cameras]
+                properties:
+                  schema_version: {const: 1}
+                  cameras: {type: array, items: {$ref: '#/components/schemas/Camera'}}
+        default: {$ref: '#/components/responses/Error'}
+  /rooms/{room_id}/cameras/{camera_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Room'}
+      - {$ref: '#/components/parameters/Camera'}
+    get:
+      summary: Device (cameras:read)
+      responses:
+        '200': {$ref: '#/components/responses/State'}
+        default: {$ref: '#/components/responses/Error'}
+  /rooms/{room_id}/cameras/{camera_id}/state:
+    parameters:
+      - {$ref: '#/components/parameters/Room'}
+      - {$ref: '#/components/parameters/Camera'}
+    get:
+      summary: Current device state (cameras:read)
+      responses:
+        '200': {$ref: '#/components/responses/State'}
+        default: {$ref: '#/components/responses/Error'}
+  /rooms/{room_id}/cameras/{camera_id}/snapshot:
+    parameters:
+      - {$ref: '#/components/parameters/Room'}
+      - {$ref: '#/components/parameters/Camera'}
+    get:
+      summary: Latest fresh frame (cameras:snapshot)
+      responses:
+        '200':
+          description: JPEG without browser overlays
+          headers:
+            Cache-Control: {schema: {const: no-store}}
+            X-Frame-Id: {schema: {type: string}}
+            X-Capture-Timestamp: {schema: {type: string, format: date-time}}
+            X-Timestamp-Source: {schema: {const: ingest}}
+            X-Geometry-Revision: {schema: {type: string}}
+            X-PTZ-State-Revision:
+              description: Present only if a pose is linked to this frame
+              schema: {type: string}
+          content:
+            image/jpeg: {schema: {type: string, format: binary}}
+        default: {$ref: '#/components/responses/Error'}
+  /rooms/{room_id}/cameras/{camera_id}/stream-session:
+    parameters:
+      - {$ref: '#/components/parameters/Room'}
+      - {$ref: '#/components/parameters/Camera'}
+    post:
+      summary: Reserved for WebRTC (cameras:stream)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preferred_transport]
+              additionalProperties: false
+              properties:
+                preferred_transport: {const: webrtc}
+      responses:
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /rooms/{room_id}/cameras/{camera_id}/stream-session/{session_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Room'}
+      - {$ref: '#/components/parameters/Camera'}
+      - {name: session_id, in: path, required: true, schema: {type: string}}
+    delete:
+      summary: No media sessions exist in this build (cameras:stream)
+      responses:
+        '404': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    integration: {type: http, scheme: bearer}
+  parameters:
+    Room: {name: room_id, in: path, required: true, schema: {type: string, pattern: '^room-[1-9][0-9]*$'}}
+    Camera: {name: camera_id, in: path, required: true, schema: {type: string, pattern: '^cam-[1-9][0-9]*$'}}
+  responses:
+    Error:
+      description: HTTP 400, 401, 403, 404, 405, 409, 429, 503 or 504
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [schema_version, error]
+            properties:
+              schema_version: {const: 1}
+              error:
+                type: object
+                required: [code, message, retryable, request_id]
+                properties:
+                  code: {type: string}
+                  message: {type: string}
+                  retryable: {type: boolean}
+                  request_id: {type: string}
+    State:
+      description: Current state with UTC response time
+      content:
+        application/json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Camera'}
+              - type: object
+                required: [schema_version, server_time]
+                properties:
+                  schema_version: {const: 1}
+                  server_time: {type: string, format: date-time}
+  schemas:
+    Camera:
+      type: object
+      required: [room_id, camera_id, name, kind, source_type, status, last_frame_at, capabilities, video, ptz, intrinsics]
+      properties:
+        room_id: {type: string}
+        camera_id: {type: string}
+        name: {type: string}
+        kind: {enum: [fixed, ptz]}
+        source_type: {enum: [ip, usb, webrtc]}
+        status: {enum: [online, degraded, offline, unknown]}
+        last_frame_at: {type: [string, 'null'], format: date-time}
+        capabilities:
+          type: object
+          required: [snapshot, stream, ptz_telemetry]
+          properties:
+            snapshot: {type: boolean}
+            stream: {const: false}
+            ptz_telemetry: {type: boolean}
+        video:
+          type: object
+          required: [width, height, fps, geometry_revision]
+          properties:
+            width: {type: [integer, 'null']}
+            height: {type: [integer, 'null']}
+            fps: {type: [number, 'null']}
+            geometry_revision: {type: [string, 'null']}
+        intrinsics: {type: 'null'}
+        ptz:
+          type: object
+          required: [moving, pan, tilt, zoom, units, observed_at, state_revision, source]
+          properties:
+            moving: {type: [boolean, 'null']}
+            pan: {type: [number, 'null']}
+            tilt: {type: [number, 'null']}
+            zoom: {type: [number, 'null']}
+            units: {const: device_native}
+            observed_at: {type: [string, 'null'], format: date-time}
+            state_revision: {type: [string, 'null']}
+            source: {enum: [measured, commanded, unknown]}
