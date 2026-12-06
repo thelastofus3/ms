@@ -12,6 +12,7 @@ import { fetchRigPackage, RiggedAvatar, type RigPackage } from "../gaussian/rigg
 import { PoseFollower, retargetBody, seatedPose } from "../gaussian/retarget";
 import type { BodyPose } from "./tracking/types";
 import { describeRoom, obstacleRuns, readGaussianPly, type RoomShape } from "./plyRoom";
+import { PoseInterpolator, RateMeter, type DisplayMode } from "./tracking/interpolation";
 
 /** A mirrored body pose older than this falls back to the walk/idle animation. */
 // Long enough to bridge a missed frame at two analysed frames a second; at 0.7 s the avatar kept dropping back to its idle animation.
@@ -52,6 +53,10 @@ export class RoomRenderer {
   private floorReferences = new THREE.Group();
   private trackingCameras = new THREE.Group();
   private peopleMarkers = new Map<string, PersonMarker>();
+  /** Where each person is drawn between measurements; see `DisplayMode`. */
+  private display = new PoseInterpolator();
+  private renderRate = new RateMeter();
+  private fixRate = new RateMeter();
   private avatarPackages = new Map<string, Promise<RigPackage>>();
   private avatarResolver: ((avatarId: string) => string) | null = null;
   private avatarUrl = "";
@@ -218,11 +223,14 @@ export class RoomRenderer {
     for (const [id, marker] of this.peopleMarkers) {
       if (wallTime >= marker.expiresAt) this.removeMarker(id);
       else {
-        marker.group.position.lerp(marker.target, 1 - Math.exp(-elapsed * 12));
+        const shown = this.display.mode === "off" ? undefined : this.display.sample(id, wallTime);
+        // Without interpolation the marker eases towards each new fix, then waits for the next one.
+        if (shown) marker.group.position.set(shown.x, marker.target.y, shown.z); else marker.group.position.lerp(marker.target, 1 - Math.exp(-elapsed * 12));
         if (marker.avatar) this.animateAvatar(marker, elapsed);
       }
     }
     this.renderer.render(this.scene, this.camera);
+    this.renderRate.tick(now);
     this.frameTime = this.frameTime * 0.97 + elapsed * 1000 * 0.03;
     if (now - this.adaptiveTime > 4000 && this.mesh) {
       const ratio = this.renderer.getPixelRatio();
@@ -348,9 +356,16 @@ export class RoomRenderer {
     if (direction.length() < 0.01) return;
     return point(direction.normalize());
   }
-  setPeople(observations: WorldPerson[]) {
+  /** How people move between measurements. */
+  setDisplayMode(mode: DisplayMode) { this.display.mode = mode; }
+  /** Frames drawn per second (each one repositions every person unless the mode is "off") and new fixes per second. */
+  displayStats() { const now = performance.now(); return { mode: this.display.mode, renderHz: this.renderRate.hz(now), fixHz: this.fixRate.hz(now) }; }
+  /** `fresh` false: the same measurements again (a repeated server snapshot), so nobody's drawn position is pushed back. */
+  setPeople(observations: WorldPerson[], fresh = true) {
     if (!this.manifest?.ready) return;
-    const current = new Set<string>();
+    const current = new Set<string>(), valid = observations.filter(person => [person.position.x, person.position.y, person.position.z, person.confidence, person.expiresAt].every(Number.isFinite) && person.expiresAt > Date.now());
+    this.display.push(valid, Date.now(), fresh);
+    if (fresh && valid.length) this.fixRate.tick(performance.now());
     for (const person of observations) {
       if (![person.position.x, person.position.y, person.position.z, person.confidence, person.expiresAt].every(Number.isFinite) || person.expiresAt <= Date.now()) continue;
       current.add(person.id);
