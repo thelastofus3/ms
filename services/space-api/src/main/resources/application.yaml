@@ -14,10 +14,25 @@ room:
     freshness-ms: ${ROOM_LHC_FRESHNESS_MS:2000}
     # Non-admin usernames allowed to use LHC cameras (comma-separated); administrators always are.
     accounts: ${ROOM_LHC_ACCOUNTS:}
-    # All LHC calls of this server together (LHC allows 60 per 10 s per client), and at most this many in flight.
-    rate-limit: ${ROOM_LHC_RATE_LIMIT:50}
+    # All LHC calls of this server together (LHC allows 800 per 10 s per client), and at most this many in flight.
+    rate-limit: ${ROOM_LHC_RATE_LIMIT:600}
     rate-window-ms: ${ROOM_LHC_RATE_WINDOW_MS:10000}
     max-concurrent: ${ROOM_LHC_MAX_CONCURRENT:4}
+    # Snapshots of one camera at least this far apart (LHC allows 13/s per camera; the proxy answers from its copy within it) and the
+    # rate the browser polls a tracked LHC camera at (thumbnails stay at one per 10 s).
+    snapshot-interval-ms: ${ROOM_LHC_SNAPSHOT_INTERVAL_MS:100}
+    tracking-fps: ${ROOM_LHC_TRACKING_FPS:5}
+    # Locating: gap between the two checked snapshots; a commanded PTZ camera (cam-84) must keep its commanded revision this long, then
+    # two frames this far apart must differ by at most this much (median 8x6-pixel tile difference of 64x36 grey images, 0-255).
+    locate-gap-ms: ${ROOM_LHC_LOCATE_GAP_MS:300}
+    ptz-settle-ms: ${ROOM_LHC_PTZ_SETTLE_MS:12000}
+    ptz-verify-gap-ms: ${ROOM_LHC_PTZ_VERIFY_GAP_MS:1000}
+    ptz-still-threshold: ${ROOM_LHC_PTZ_STILL_THRESHOLD:6}
+  localizer:
+    # false on servers without an automatic camera localizer: automatic locate answers 409 LOCALIZER_UNAVAILABLE, the web offers floor points.
+    enabled: ${ROOM_LOCALIZER_ENABLED:true}
+    # Sweep that deletes stored alignment frames of finished alignments and of any older than an hour.
+    frame-cleanup-ms: ${ROOM_LOCALIZER_FRAME_CLEANUP_MS:300000}
 spring:
   datasource:
     url: ${ROOM_DATABASE_URL:jdbc:postgresql://localhost:15433/rooms}

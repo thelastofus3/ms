@@ -25,6 +25,7 @@ public class AlignmentController {
     private final TrackingController tracking;
     private final RoomQuotaService quota;
     private final TransactionTemplate tx;
+    @org.springframework.beans.factory.annotation.Value("${room.localizer.enabled:true}") boolean localizerEnabled=true;
     public record Request(String name,UUID cameraId,Integer sceneVersion,Integer imageWidth,Integer imageHeight,String imageDataUrl,String frameId) {}
     private static final java.util.regex.Pattern FRAME_ID=java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1,128}");
     private static final Map<String,String> STAGES=Map.of("load_room_map","loading_map","extract_features","extracting","match_room","matching",
@@ -112,6 +113,21 @@ public class AlignmentController {
             LoggerFactory.getLogger(AlignmentController.class).warn("Camera alignment allocation reconciliation will be retried for {}",job);
         }
     }
+    /**
+     * Camera frames may show people: none stays stored once its alignment is over, even when nobody polls it and no localizer ever runs.
+     * Expires overdue alignments of every room, then deletes the frames of finished ones and of any alignment older than an hour.
+     */
+    @org.springframework.scheduling.annotation.Scheduled(initialDelayString="${room.localizer.frame-cleanup-ms:300000}",fixedDelayString="${room.localizer.frame-cleanup-ms:300000}",scheduler="roomQuotaCleanupScheduler")
+    public void sweepFrames() {
+        try {
+            var now=java.time.Instant.now();
+            for(var job:db.queryForList("SELECT DISTINCT job_id FROM room_camera_alignments WHERE state IN ('QUEUED','RUNNING','READY') AND (created_at<=? OR (state='RUNNING' AND lease_until<=?))",UUID.class,
+                    Timestamp.from(now.minusSeconds(600)),Timestamp.from(now)))
+                expire(job);
+            for(var row:db.queryForList("SELECT * FROM room_camera_alignments WHERE frame_deleted_at IS NULL AND (state IN ('FAILED','CANCELLED','APPLIED') OR created_at<=?) ORDER BY created_at LIMIT 500",Timestamp.from(now.minusSeconds(3600))))
+                deleteFrame(row);
+        } catch(RuntimeException error) { LoggerFactory.getLogger(AlignmentController.class).warn("Camera alignment frame sweep will be retried"); }
+    }
     private void expire(UUID job) {
         db.queryForList("""
             UPDATE room_camera_alignments a SET state='FAILED',stage='expired',error='Camera alignment expired or its room/camera setup changed. Align automatically again.',
@@ -161,6 +177,8 @@ public class AlignmentController {
     @PostMapping
     public Map<String,Object> create(@PathVariable UUID job,@RequestBody Request body,HttpServletRequest request) {
         ownedJob(job,owner(request),false);
+        // Without a localizer the frame would only wait (and may show people): refuse before storing anything.
+        if(!localizerEnabled)throw LhcAlignmentController.localizerUnavailable();
         return enqueue(job,owner(request),body,jpeg(body),null);
     }
     /** Stores a validated JPEG ({@link #jpeg}) and queues its alignment for the localizer; shared by browser uploads and LHC snapshots. */

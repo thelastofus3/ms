@@ -83,6 +83,10 @@ services:
       ROOM_LHC_TOKEN_FILE: ${ROOM_LHC_TOKEN_FILE:-}
       ROOM_LHC_FRESHNESS_MS: ${ROOM_LHC_FRESHNESS_MS:-2000}
       ROOM_LHC_ACCOUNTS: ${ROOM_LHC_ACCOUNTS:-}
+      ROOM_LHC_SNAPSHOT_INTERVAL_MS: ${ROOM_LHC_SNAPSHOT_INTERVAL_MS:-100}
+      ROOM_LHC_TRACKING_FPS: ${ROOM_LHC_TRACKING_FPS:-5}
+      # The room-localizer service runs here; false = automatic camera location refused (floor points only).
+      ROOM_LOCALIZER_ENABLED: ${ROOM_LOCALIZER_ENABLED:-true}
     volumes: ["${ROOM_LHC_TOKEN_DIR:-./.runtime/lhc-token}:/run/lhc-token:ro"]
     depends_on:
       room-db: { condition: service_healthy }

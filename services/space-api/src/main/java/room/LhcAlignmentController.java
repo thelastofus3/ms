@@ -14,13 +14,16 @@ import java.util.*;
 
 /**
  * Automatic location of an LHC camera from server-side snapshots. Before the newest frame is queued for the localizer (same path as a
- * browser upload, source "lhc") the camera must be shown to stand still: /state, two snapshots at least a second apart (LHC allows one per
- * camera per second), /state again. Both frames must be distinct and fresh (capture time vs LHC server time), carry the image geometry of
- * /state, and a PTZ camera must report measured, not moving telemetry with one state revision throughout. Gate failures are coded
- * CAMERA_MOVING / FRAME_STALE (409); LHC outages pass through as 503 CAMERA_OFFLINE / SOURCE_TIMEOUT / FRAME_STALE.
+ * browser upload, source "lhc") the camera must be shown to stand still: /state, two snapshots at least {@code room.lhc.locate-gap-ms}
+ * apart, /state again. Both frames must be distinct and fresh (capture time vs LHC server time), carry the image geometry of /state, and a
+ * measured PTZ camera must report moving=false with one state revision throughout and telemetry observed around the frames' time. A
+ * commanded PTZ camera is proven still by {@link LhcClient#verifyCommanded} (settle time + image check). Gate failures are coded
+ * CAMERA_MOVING / FRAME_STALE / GEOMETRY_UNKNOWN (409); LHC outages pass through as 503 CAMERA_OFFLINE / SOURCE_TIMEOUT / FRAME_STALE.
+ * Without a localizer on this server ({@code room.localizer.enabled=false}) it answers 409 LOCALIZER_UNAVAILABLE before touching LHC.
  */
 @RestController
 public class LhcAlignmentController {
+    @org.springframework.beans.factory.annotation.Value("${room.localizer.enabled:true}") boolean localizerEnabled=true;
     private static final int MAX_SIDE=1280,MAX_FUTURE_MS=1000;
     private final JdbcTemplate db;
     private final LhcClient lhc;
@@ -35,14 +38,24 @@ public class LhcAlignmentController {
     static String text(JsonNode node) { return node!=null && node.isTextual() && !node.asText().isBlank() ? node.asText():null; }
     private static ApiErrors.Coded moving(String message) { return new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING",message,true); }
     private static ApiErrors.Coded stale(String message) { return new ApiErrors.Coded(HttpStatus.CONFLICT,"FRAME_STALE",message,true); }
-    /** PTZ state revision of a PTZ camera proven still by measured telemetry; null for a fixed camera. Unknown or commanded never counts. */
-    static String still(JsonNode state) {
+    static ApiErrors.Coded localizerUnavailable() {
+        return new ApiErrors.Coded(HttpStatus.CONFLICT,"LOCALIZER_UNAVAILABLE","Automatic camera location is not available on this server. Match four floor points instead.",false);
+    }
+    /**
+     * PTZ pose of a camera state: null for a fixed camera; a measured one must report moving=false (still for at least a second) with a
+     * revision and observed_at; a commanded one (where LHC sent it, moving always null) only its revision and is proven still separately
+     * ({@link LhcClient#verifyCommanded}). Unknown telemetry never counts.
+     */
+    record Ptz(String revision,boolean commanded,long observedAt) {}
+    static Ptz ptz(JsonNode state) {
         if(!"ptz".equals(state.path("kind").asText()))return null;
-        var ptz=state.path("ptz");String revision=LhcClient.revision(ptz.path("state_revision"));
-        if(!ptz.path("moving").isBoolean() || !"measured".equals(ptz.path("source").asText()) || revision==null)
+        var ptz=state.path("ptz");String revision=LhcClient.revision(ptz.path("state_revision")),source=ptz.path("source").asText();
+        if("commanded".equals(source) && revision!=null)return new Ptz(revision,true,Long.MIN_VALUE);
+        long observed=time(text(ptz.path("observed_at")));
+        if(!ptz.path("moving").isBoolean() || !"measured".equals(source) || revision==null || observed==Long.MIN_VALUE)
             throw moving("PTZ state unknown; verification required. The LHC camera must report measured pan/tilt/zoom telemetry.");
         if(ptz.path("moving").asBoolean())throw moving("The PTZ camera is moving. Locate it once it has stopped.");
-        return revision;
+        return new Ptz(revision,false,observed);
     }
     private static long time(String value) {
         try { return value==null ? Long.MIN_VALUE:Instant.parse(value).toEpochMilli(); } catch(java.time.format.DateTimeParseException e) { return Long.MIN_VALUE; }
@@ -55,14 +68,34 @@ public class LhcAlignmentController {
         if("offline".equals(status) || "unknown".equals(status))throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera is offline. Retry when it is online.",true);
         if(!first.path("capabilities").path("snapshot").asBoolean(false))throw new ApiErrors.Coded(HttpStatus.CONFLICT,"SNAPSHOT_UNSUPPORTED","This LHC camera does not offer snapshots.",false);
         String geometry=LhcClient.revision(first.path("video").path("geometry_revision"));
-        // No current geometry = no frames: one snapshot surfaces LHC's own reason (SOURCE_TIMEOUT, FRAME_STALE, CAMERA_OFFLINE).
+        // No current geometry: one snapshot surfaces LHC's own reason (SOURCE_TIMEOUT, FRAME_STALE, CAMERA_OFFLINE); frames without it
+        // (zoom unknown, e.g. a PTZ camera nobody has sent anywhere yet) must not be measured.
         if(geometry==null)lhc.snapshot(room,camera,true);
-        if(geometry==null)throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera has no current image geometry (no frames).",true);
-        String ptz=still(first);
-        var snapshots=List.of(lhc.snapshot(room,camera,true),lhc.snapshot(room,camera,true));
+        if(geometry==null)throw new ApiErrors.Coded(HttpStatus.CONFLICT,"GEOMETRY_UNKNOWN","LHC does not know this camera's current image geometry (resolution or zoom), so its frames cannot be measured. Retry later.",true);
+        var pose=ptz(first);String ptz=pose==null ? null:pose.revision();
+        List<LhcClient.Snapshot> snapshots;
+        if(pose!=null && pose.commanded())snapshots=lhc.verifyCommanded(room,camera,ptz);
+        else {
+            var one=lhc.snapshot(room,camera,true);
+            LhcClient.pause(one.receivedAt()+lhc.settings.locateGapMs()-System.currentTimeMillis());
+            snapshots=List.of(one,lhc.snapshot(room,camera,true));
+        }
         var last=lhc.state(room,camera);
+        // Measured telemetry must describe the frames: moving=false means still for the second before observed_at, so the state before
+        // covers the first frame and a state observed after the last frame closes the window (LHC refreshes /state every 0.5 s).
+        for(int attempt=0;pose!=null && !pose.commanded() && attempt<3;attempt++) {
+            var now=ptz(last);long lastFrame=time(snapshots.get(1).capturedAt());
+            if(now==null || now.commanded() || lastFrame==Long.MIN_VALUE || now.observedAt()>=lastFrame)break;
+            LhcClient.pause(600);last=lhc.state(room,camera);
+        }
         if(!Objects.equals(geometry,LhcClient.revision(last.path("video").path("geometry_revision"))))throw moving("The LHC camera's image geometry changed while it was being located.");
-        if(!Objects.equals(ptz,still(last)))throw moving("The PTZ camera moved while it was being located.");
+        var end=ptz(last);
+        if(!Objects.equals(ptz,end==null ? null:end.revision()) || pose!=null && end!=null && pose.commanded()!=end.commanded())throw moving("The PTZ camera moved while it was being located.");
+        if(pose!=null && !pose.commanded()) {
+            long firstFrame=time(snapshots.get(0).capturedAt()),lastFrame=time(snapshots.get(1).capturedAt());
+            if(firstFrame!=Long.MIN_VALUE && pose.observedAt()-1000>firstFrame || lastFrame!=Long.MIN_VALUE && end.observedAt()<lastFrame)
+                throw moving("The PTZ camera's telemetry does not cover the frames' time; locate it again.");
+        }
         var frames=new ArrayList<Map<String,Object>>();
         for(var s:snapshots) {
             long captured=time(s.capturedAt());
@@ -101,6 +134,7 @@ public class LhcAlignmentController {
     @PostMapping("/v1/rooms/jobs/{job}/tracking/alignments/lhc")
     public Map<String,Object> locate(@PathVariable UUID job,@RequestBody Request body,HttpServletRequest request) {
         lhc.requireAccount(request);String owner=(String)request.getAttribute("roomOwner");
+        if(!localizerEnabled)throw localizerUnavailable();
         if(body==null)throw new IllegalArgumentException("Supply the LHC camera id and a camera name.");
         String camera=LhcClient.camera(body.lhcCameraId());
         String name=body.name()==null ? camera:body.name().trim();

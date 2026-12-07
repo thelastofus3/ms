@@ -24,8 +24,8 @@ import java.util.regex.Pattern;
 /**
  * In-JVM test double of the LHC Digital Twin API v1 (contracts/lhc/openapi-v1.yaml), for API unit tests.
  * Behaviour follows the LHC simulator: Bearer grants with scopes and camera bindings, uniform 404 for unknown or unbound
- * resources, 400 for unexpected query/body, 405 with Allow, 429 (requests per 10 s window per client, one snapshot per camera
- * per interval), errors {schema_version:1,error:{code,message,retryable,request_id}}, Cache-Control no-store everywhere,
+ * resources, 400 for unexpected query/body, 405 with Allow, 429 (requests per 10 s window per client, default 800 like the real
+ * LHC; one snapshot per camera per interval, default 77 ms = 13/s), errors {schema_version:1,error:{code,message,retryable,request_id}}, Cache-Control no-store everywhere,
  * stream-session POST 409 STREAM_UNSUPPORTED and DELETE 404. Cameras are driven by switches instead of the simulator's clock.
  * Default cameras = the simulator's: room-1 cam-1 PTZ (ip), cam-2 offline; room-2 cam-3 fixed usb, cam-4 timeout.
  */
@@ -40,7 +40,7 @@ final class LhcTestServer implements AutoCloseable {
 
     enum Scenario { ONLINE, OFFLINE, TIMEOUT }
     record Grant(String client,Set<String> scopes,Set<String> cameras,Instant expires) {}
-    record Request(String method,String path,String query,boolean bearer,int status) {}
+    record Request(String method,String path,String query,boolean bearer,int status,int remotePort) {}
 
     static final class Camera {
         final String id,roomId,name,kind,sourceType;
@@ -51,6 +51,8 @@ final class LhcTestServer implements AutoCloseable {
         volatile Boolean ptzMoving;volatile String ptzRevision;volatile Double pan,tilt,zoom;volatile String ptzSource="unknown";
         volatile boolean ptzLinkedToFrame=true;
         volatile long frame;
+        /** Horizontal shift of the test pattern (a turned camera); {@code drift} pixels are added after every snapshot (a camera still turning). */
+        volatile int view,drift;volatile Instant commandedAt;volatile Duration observedLag=Duration.ZERO;
         Camera(String id,String roomId,String name,String kind,String sourceType) { this.id=id;this.roomId=roomId;this.name=name;this.kind=kind;this.sourceType=sourceType; }
     }
 
@@ -62,8 +64,8 @@ final class LhcTestServer implements AutoCloseable {
     private final Map<String,int[]> windows=new ConcurrentHashMap<>();
     private final Map<String,byte[]> jpegs=new ConcurrentHashMap<>();
     private final List<Request> requests=new CopyOnWriteArrayList<>();
-    private volatile int requestLimit=60;
-    private volatile Duration snapshotInterval=Duration.ofSeconds(1),fresh=Duration.ofSeconds(2),offline=Duration.ofSeconds(10),delay=Duration.ZERO;
+    private volatile int requestLimit=800;
+    private volatile Duration snapshotInterval=Duration.ofMillis(77),fresh=Duration.ofSeconds(2),offline=Duration.ofSeconds(10),delay=Duration.ZERO;
     private volatile int forcedStatus;private volatile String forcedCode;
 
     LhcTestServer() {
@@ -116,6 +118,17 @@ final class LhcTestServer implements AutoCloseable {
         c.pan=moving==null ? null:0.0;c.tilt=moving==null ? null:0.0;c.zoom=moving==null ? null:1.0;
         return this;
     }
+    /** Commanded PTZ (LHC reports where the camera was sent, not where it is): moving always null, observed_at = when it was commanded. */
+    LhcTestServer commanded(String cameraId,String stateRevision,double pan) {
+        var c=camera(cameraId);
+        if(!"ptz".equals(c.kind)) throw new IllegalArgumentException(cameraId+" is not a PTZ camera");
+        c.ptzMoving=null;c.ptzRevision=stateRevision;c.ptzSource="commanded";c.pan=pan;c.tilt=0.0;c.zoom=0.0;c.commandedAt=Instant.now();
+        return this;
+    }
+    /** Measured telemetry observed this long ago (LHC refreshes /state every 0.5 s; a stuck telemetry feed lags more). */
+    LhcTestServer observedLag(String cameraId,Duration lag) { camera(cameraId).observedLag=lag;return this; }
+    /** What the camera shows: the test pattern shifted by {@code view} pixels, plus {@code drift} more after each snapshot. */
+    LhcTestServer view(String cameraId,int view,int drift) { var c=camera(cameraId);c.view=view;c.drift=drift;return this; }
     /** Real LHC sends X-PTZ-State-Revision only when a pose is synchronised with the frame. */
     LhcTestServer ptzLinkedToFrame(String cameraId,boolean linked) { camera(cameraId).ptzLinkedToFrame=linked;return this; }
     LhcTestServer requestLimit(int perTenSeconds) { requestLimit=perTenSeconds;return this; }
@@ -148,7 +161,7 @@ final class LhcTestServer implements AutoCloseable {
             } catch(InterruptedException e) { Thread.currentThread().interrupt();status=503;sendError(ex,503,"SERVICE_UNAVAILABLE",requestId); }
         } finally {
             // Recorded before the client can see the response end, so a test reading requests() right after a call sees it.
-            requests.add(new Request(ex.getRequestMethod(),path,query,auth!=null&&auth.startsWith("Bearer "),status));
+            requests.add(new Request(ex.getRequestMethod(),path,query,auth!=null&&auth.startsWith("Bearer "),status,ex.getRemoteAddress().getPort()));
             ex.close();
         }
     }
@@ -238,10 +251,10 @@ final class LhcTestServer implements AutoCloseable {
         out.put("video",video);
         out.put("intrinsics",null);
         var ptz=new LinkedHashMap<String,Object>();
-        boolean measured="measured".equals(c.ptzSource);
-        ptz.put("moving",measured ? c.ptzMoving:null);ptz.put("pan",measured ? c.pan:null);ptz.put("tilt",measured ? c.tilt:null);ptz.put("zoom",measured ? c.zoom:null);
-        ptz.put("units","device_native");ptz.put("observed_at",measured ? UTC.format(Instant.now()):null);
-        ptz.put("state_revision",measured ? c.ptzRevision:null);ptz.put("source",measured ? "measured":"unknown");
+        boolean measured="measured".equals(c.ptzSource),known=measured || "commanded".equals(c.ptzSource);
+        ptz.put("moving",measured ? c.ptzMoving:null);ptz.put("pan",known ? c.pan:null);ptz.put("tilt",known ? c.tilt:null);ptz.put("zoom",known ? c.zoom:null);
+        ptz.put("units","device_native");ptz.put("observed_at",measured ? UTC.format(Instant.now().minus(c.observedLag)):known ? UTC.format(c.commandedAt):null);
+        ptz.put("state_revision",known ? c.ptzRevision:null);ptz.put("source",known ? c.ptzSource:"unknown");
         out.put("ptz",ptz);
         return out;
     }
@@ -263,7 +276,9 @@ final class LhcTestServer implements AutoCloseable {
         h.set("X-Timestamp-Source","ingest");
         h.set("X-Geometry-Revision",c.geometryRevision);
         if("measured".equals(c.ptzSource)&&c.ptzLinkedToFrame&&c.ptzRevision!=null) h.set("X-PTZ-State-Revision",c.ptzRevision);
-        byte[] jpeg=jpegs.computeIfAbsent(c.width+"x"+c.height,k->pattern(c.width,c.height));
+        int shift;synchronized(c) { shift=c.view;c.view+=c.drift; }
+        int w=c.width,hh=c.height;
+        byte[] jpeg=jpegs.computeIfAbsent(w+"x"+hh+"+"+shift,k->pattern(w,hh,shift));
         ex.sendResponseHeaders(200,jpeg.length);
         ex.getResponseBody().write(jpeg);
         return 200;
@@ -277,11 +292,14 @@ final class LhcTestServer implements AutoCloseable {
         return status;
     }
 
-    static byte[] pattern(int width,int height) {
+    static byte[] pattern(int width,int height) { return pattern(width,height,0); }
+    /** A smooth texture plus the checkerboard, seen {@code shift} pixels further right (a turned camera differs nearly everywhere). */
+    static byte[] pattern(int width,int height,int shift) {
         var image=new BufferedImage(width,height,BufferedImage.TYPE_INT_RGB);
-        var g=image.createGraphics();
-        for(int x=0;x<width;x+=40) for(int y=0;y<height;y+=40) { g.setColor(((x+y)/40)%2==0 ? Color.DARK_GRAY:Color.LIGHT_GRAY);g.fillRect(x,y,40,40); }
-        g.dispose();
+        for(int x=0;x<width;x++) for(int y=0;y<height;y++) {
+            int u=x+shift,v=(int)(128+70*Math.sin(u/23.0)*Math.cos(y/17.0)+(((u/40)+(y/40))%2==0 ? -40:40));
+            v=Math.max(0,Math.min(255,v));image.setRGB(x,y,v*0x10101);
+        }
         try { var out=new ByteArrayOutputStream();ImageIO.write(image,"jpg",out);return out.toByteArray(); } catch(IOException e) { throw new IllegalStateException(e); }
     }
 }

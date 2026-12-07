@@ -32,7 +32,7 @@ class LhcControllerTest {
 
     @BeforeEach void start() throws Exception {
         server=new LhcTestServer();token=server.demoToken();var file=dir.resolve("token");Files.writeString(file,token);
-        client=new LhcClient(server.baseUrl(),file.toString(),1000);
+        client=new LhcClient(server.baseUrl(),file.toString(),1000,LhcClient.Settings.defaults().ptz(600,200,6));
         var source=new JdbcDataSource();source.setURL("jdbc:h2:mem:lhc-"+UUID.randomUUID()+";MODE=PostgreSQL;DB_CLOSE_DELAY=-1");
         db=new JdbcTemplate(source);
         db.execute("CREATE TABLE room_jobs(id uuid PRIMARY KEY,owner text,state text,kind text DEFAULT 'capture')");
@@ -92,6 +92,7 @@ class LhcControllerTest {
         assertNotNull(response.getHeaders().getFirst("X-Frame-Id"));assertNotNull(response.getHeaders().getFirst("X-Capture-Timestamp"));
         assertEquals("ingest",response.getHeaders().getFirst("X-Timestamp-Source"));assertEquals("mock-g0",response.getHeaders().getFirst("X-Geometry-Revision"));
         assertEquals("mock-p0-0",response.getHeaders().getFirst("X-PTZ-State-Revision"));
+        long age=Long.parseLong(response.getHeaders().getFirst("X-Frame-Age-Ms"));assertTrue(age>=150 && age<2000,"frame age "+age);
         assertFalse(response.getHeaders().toString().contains(token));
         coded(HttpStatus.CONFLICT,"STREAM_UNSUPPORTED",() -> proxy.createStream("room-1","cam-1",new LhcController.StreamRequest("webrtc"),request(owner)));
     }
@@ -122,6 +123,42 @@ class LhcControllerTest {
         assertTrue(unknown.getReason().startsWith("PTZ state unknown"));
         verify(alignments,times(1)).enqueue(any(),any(),any(),any(),any());
     }
+    @Test void theTwoLocateFramesAreTheConfiguredGapApartAndCoveredByTelemetry() {
+        link("room-1");
+        locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner));
+        var snaps=server.requests().stream().filter(r -> r.path().endsWith("/snapshot")).count();assertEquals(2,snaps);
+        @SuppressWarnings("unchecked") var frames=(List<Map<String,Object>>)((Map<String,Object>)locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)).get("lhc")).get("frames");
+        long gap=java.time.Instant.parse((String)frames.get(1).get("capturedAt")).toEpochMilli()-java.time.Instant.parse((String)frames.get(0).get("capturedAt")).toEpochMilli();
+        assertTrue(gap>=280 && gap<1000,"gap "+gap);
+        // Telemetry observed before the newest frame does not prove the camera was still when it was taken.
+        server.observedLag("cam-1",Duration.ofSeconds(3));
+        var lag=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)));
+        assertTrue(lag.getReason().contains("telemetry"),lag.getReason());
+        verify(alignments,times(2)).enqueue(any(),any(),any(),any(),any());
+    }
+    @Test void aCommandedPtzIsLocatedOnceSettledAndItsImageHolds() throws Exception {
+        link("room-1");server.commanded("cam-1","cmd-7",0.13);
+        var early=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)));
+        assertTrue(early.getReason().contains("waiting for it to settle"));assertNotNull(early.getHeaders().getFirst("Retry-After"));
+        Thread.sleep(650);
+        locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner));
+        var lhc=ArgumentCaptor.forClass(AlignmentController.LhcFrame.class);
+        verify(alignments).enqueue(any(),any(),any(),any(),lhc.capture());assertEquals("cmd-7",lhc.getValue().ptzStateRevision());
+        server.view("cam-1",0,40);Thread.sleep(50);
+        var turning=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)));
+        assertTrue(turning.getReason().contains("still changing"),turning.getReason());
+        verify(alignments,times(1)).enqueue(any(),any(),any(),any(),any());
+    }
+    @Test void withoutALocalizerAutomaticLocateIsRefusedBeforeLhcIsAsked() {
+        link("room-2");int before=server.requests().size();
+        locator.localizerEnabled=false;proxy.localizerEnabled=false;
+        var off=coded(HttpStatus.CONFLICT,"LOCALIZER_UNAVAILABLE",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner)));
+        assertFalse(off.retryable);assertEquals(before,server.requests().size());
+        assertEquals(false,proxy.trackingConfig().get("localizerEnabled"));
+        var config=proxy.config(request(owner));
+        assertEquals(100L,config.get("snapshotIntervalMs"));assertEquals(5,config.get("trackingFps"));assertEquals(false,config.get("localizerEnabled"));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> proxy.config(user(owner,"owner",Role.RECONSTRUCTOR)));
+    }
     @Test void staleOfflineTimedOutAndChangingCamerasAreRefused() throws Exception {
         link("room-2");
         server.frameAge("cam-3",Duration.ofMillis(1500));
@@ -132,7 +169,7 @@ class LhcControllerTest {
         server.offline("cam-3");
         coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner)));
         server.online("cam-3");
-        var change=new Thread(() -> { try { Thread.sleep(500); } catch(InterruptedException ignored) {} server.geometry("cam-3","mock-g1",320,240); });
+        var change=new Thread(() -> { try { Thread.sleep(150); } catch(InterruptedException ignored) {} server.geometry("cam-3","mock-g1",320,240); });
         change.start();
         var moved=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner)));
         change.join();assertTrue(moved.getReason().contains("geometry"));
@@ -242,6 +279,21 @@ class LhcControllerTest {
         assertThrows(IllegalArgumentException.class,() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","g".repeat(257),null),request(owner)));
         coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),user(owner,"owner",Role.RECONSTRUCTOR)));
         assertTrue(inserts(mockDb).isEmpty());
+    }
+    @Test void floorPointsOfACommandedPtzWaitForItToSettle() throws Exception {
+        var mockDb=mock(JdbcTemplate.class);var controller=floorPoints(mockDb,mock(ObjectStorage.class));
+        when(mockDb.queryForList(contains("FROM room_tracking_cameras WHERE id=?"),any(UUID.class),eq(job))).thenAnswer(call -> {
+            var row=new HashMap<String,Object>(Map.of("id",call.getArgument(1),"name","PTZ","scene_version",3,"revision",UUID.randomUUID(),"image_width",320,"image_height",240,
+                    "points","[]","homography","[]","fit_error_meters",0.0,"updated_at",new java.sql.Timestamp(0)));
+            row.putAll(Map.of("source","lhc","lhc_camera_id","cam-1","geometry_revision","mock-g0","ptz_state_revision","cmd-3"));return List.of(row);
+        });
+        server.commanded("cam-1","cmd-3",0.2);
+        var early=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3"),request(owner)));
+        assertTrue(early.getReason().startsWith("PTZ was moved recently"));
+        Thread.sleep(650);
+        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-old"),request(owner)));
+        assertEquals("cmd-3",controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3"),request(owner)).get("ptzStateRevision"));
+        assertTrue(inserts(mockDb).getFirst().contains("cmd-3"));
     }
     @Test void aConcurrentSaveOfTheSameLhcCameraIsAConflict() {
         var mockDb=mock(JdbcTemplate.class);var controller=floorPoints(mockDb,mock(ObjectStorage.class));

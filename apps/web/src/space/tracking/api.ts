@@ -19,7 +19,11 @@ export type CameraAlignment = { id: string; state: "QUEUED" | "RUNNING" | "READY
   errorCode?: AlignmentErrorCode | string | null; status?: AlignmentStatus | string | null; timings?: Record<string, number> | null; diagnostics?: AlignmentDiagnostics | null; frameId?: string | null; method?: LocalizationMethod | string | null; deadlineAt?: string | null };
 /** Contract v1 localization result of a saved camera (Z-up metres, row-major T_world_from_camera). */
 export const localizationUrl = (jobId: string, cameraId: string) => `${path(jobId)}/cameras/${encodeURIComponent(cameraId)}/localization`;
-export const locateCamera = (jobId: string, body: { name: string; cameraId: string | null; sceneVersion: number; imageWidth: number; imageHeight: number; imageDataUrl: string; frameId?: string }, signal?: AbortSignal) => request<CameraAlignment>(`${path(jobId)}/alignments`, body, signal);
+let localizerConfig: Promise<boolean> | undefined;
+/** Whether this room service locates cameras automatically (`GET /v1/rooms/tracking/config`); older services always did. Asked once per page. */
+export const localizerEnabled = () => localizerConfig ??= request<{ localizerEnabled?: boolean }>("/v1/rooms/tracking/config")
+  .then(data => data?.localizerEnabled !== false, () => { localizerConfig = undefined; return true; });
+export const locateCamera =(jobId: string, body: { name: string; cameraId: string | null; sceneVersion: number; imageWidth: number; imageHeight: number; imageDataUrl: string; frameId?: string }, signal?: AbortSignal) => request<CameraAlignment>(`${path(jobId)}/alignments`, body, signal);
 export const alignment = (jobId: string, id: string, signal?: AbortSignal) => request<CameraAlignment>(`${path(jobId)}/alignments/${encodeURIComponent(id)}`, undefined, signal);
 export const applyAlignment = (jobId: string, id: string, signal?: AbortSignal) => request<CameraCalibration>(`${path(jobId)}/alignments/${encodeURIComponent(id)}/apply`, {}, signal);
 export const cancelAlignment = (jobId: string, id: string) => request<CameraAlignment>(`${path(jobId)}/alignments/${encodeURIComponent(id)}/cancel`, {});
