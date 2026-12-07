@@ -29,13 +29,13 @@ public class AlignmentController {
     private static final java.util.regex.Pattern FRAME_ID=java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1,128}");
     private static final Map<String,String> STAGES=Map.of("load_room_map","loading_map","extract_features","extracting","match_room","matching",
             "estimate_pose","estimating_pose","validate_pose","validating");
-    /** Public contract status, derived from the stored state, worker stage and failure code (never stored). */
     /** The worker publishes its warm/cold processing budget in progress.deadlineAt (epoch ms); the ten-minute expiry stays the upper bound. */
     static java.time.Instant deadlineAt(java.time.Instant created,JsonNode progress) {
         var expiry=created.plusSeconds(600);var budget=progress==null ? null:progress.path("deadlineAt");
         if(budget==null || !budget.isIntegralNumber() || budget.asLong()<=created.toEpochMilli() || budget.asLong()>=expiry.toEpochMilli())return expiry;
         return java.time.Instant.ofEpochMilli(budget.asLong());
     }
+    /** Public contract status, derived from the stored state, worker stage and failure code (never stored). */
     static String publicStatus(String state,String stage,String errorCode) {
         return switch(state==null ? "":state) {
             case "QUEUED" -> "queued";

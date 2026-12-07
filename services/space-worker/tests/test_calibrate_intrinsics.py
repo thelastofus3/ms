@@ -97,6 +97,39 @@ class CalibrateIntrinsicsTest(unittest.TestCase):
             self.assertEqual(len(result["calibration"]["per_view_rms_px"]), result["calibration"]["views_used"])
             code2, _, _ = run(["--input", str(frames), "--out", str(Path(tmp) / "again.json")])
             self.assertEqual(json.loads((Path(tmp) / "again.json").read_text())["calibration_id"], result["calibration_id"])
+            code3, stdout3, stderr3 = run(["--input", str(frames)])
+            self.assertEqual(code3, 0, stderr3)
+            self.assertEqual(json.loads(stdout3)["calibration_id"], result["calibration_id"])
+            self.assertIn("board found in", stderr3)
+
+    def test_video_without_a_frame_count_is_capped_at_max_views(self):
+        class Capture:
+            def __init__(self, path): self.index = -1
+            def get(self, prop): return 0
+            def grab(self): self.index += 1; return self.index < 1000
+            def retrieve(self): return True, np.full((4, 4, 3), self.index % 256, np.uint8)
+            def release(self): pass
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.mp4"; clip.write_bytes(b"x")
+            original, cal.cv2.VideoCapture = cal.cv2.VideoCapture, Capture
+            try:
+                views, _ = cal.read_views(clip, 1, 60)
+            finally:
+                cal.cv2.VideoCapture = original
+        names = [name for name, _ in views]
+        self.assertEqual(len(views), 60)
+        self.assertEqual(names[0], "frame000000"); self.assertGreater(int(names[-1][5:]), 900)
+
+    def test_inputs_without_decodable_frames_say_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "broken.png").write_bytes(b"not an image")
+            with self.assertRaises(SystemExit) as caught:
+                cal.read_views(tmp, 1, 60)
+            self.assertIn("no decodable images", str(caught.exception))
+            clip = Path(tmp) / "clip.mp4"; clip.write_bytes(b"not a video")
+            with self.assertRaises(SystemExit) as caught:
+                cal.read_views(clip, 1, 60)
+            self.assertIn("no frames could be decoded", str(caught.exception))
 
     def test_rejects_frames_without_board(self):
         with tempfile.TemporaryDirectory() as tmp:

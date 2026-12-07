@@ -185,6 +185,7 @@ export class PeopleFusion {
         position: { x: fused.x, y: best.person.position.y, z: fused.z }, confidence: Math.min(0.99, 1 - group.reduce((miss, item) => miss * (1 - item.person.confidence), 1)),
         expiresAt: Math.max(...group.map(item => item.camera.expiresAt)), positionMethod: floor ? "floor" as const : "estimated" as const, uncertaintyMeters,
         body: group.filter(item => item.person.body).sort((a, b) => a.covariance[0] + a.covariance[2] - b.covariance[0] - b.covariance[2])[0]?.person.body, cameras: group.length,
+        measuredAt: group.some(item => item.camera.capturedAt !== undefined) ? Math.max(...group.flatMap(item => item.camera.capturedAt ?? [])) : undefined,
       };
     });
   }

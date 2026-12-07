@@ -65,6 +65,8 @@ def read_views(source, every, max_views):
             image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
             if image is not None:
                 views.append((p.name, image))
+        if not views:
+            raise SystemExit(f"no decodable images ({', '.join(sorted(IMAGE_TYPES))}) in {source}")
         return views, digest.hexdigest()
     if not source.is_file():
         raise SystemExit(f"input not found: {source}")
@@ -82,10 +84,16 @@ def read_views(source, every, max_views):
             ok, image = capture.retrieve()
             if ok:
                 views.append((f"frame{index:06d}", image))
+                # The frame count is unknown or wrong for some containers: keep every other view and halve the rate, so memory
+                # stays bounded and the kept views still span the whole clip.
+                if max_views and len(views) >= 2 * max_views:
+                    views, step = views[::2], step * 2
         index += 1
     capture.release()
     if not views:
-        raise SystemExit(f"cannot decode video: {source}")
+        raise SystemExit(f"no frames could be decoded from {source} (not a video, or a codec this OpenCV build cannot read)")
+    if max_views and len(views) > max_views:
+        views = [views[i] for i in np.linspace(0, len(views) - 1, max_views).round().astype(int)]
     return views, digest.hexdigest()
 
 
@@ -207,14 +215,15 @@ def main(argv=None):
     width, height = sizes.pop()
     if (args.width and args.width != width) or (args.height and args.height != height):
         print(f"REJECTED: frames are {width}x{height} but the live mode is {args.width}x{args.height}; capture the board in the live mode", file=sys.stderr); return 2
-    print(f"{len(views)} frames {width}x{height}, board found in {len(found)}, skipped {len(skipped)}")
+    # Diagnostics go to stderr: without --out, stdout is the intrinsics JSON alone.
+    print(f"{len(views)} frames {width}x{height}, board found in {len(found)}, skipped {len(skipped)}", file=sys.stderr)
     result, reasons, warnings = calibrate(found, width, height, min_views=args.min_views, max_rms=args.max_rms, min_coverage=args.min_coverage, fix_k3=args.fix_k3)
     if result:
         for v in result["views"]:
-            print(f"  {v['name']:<32} {v['corners']:>4} corners  {v['rms_px']:.3f} px")
+            print(f"  {v['name']:<32} {v['corners']:>4} corners  {v['rms_px']:.3f} px", file=sys.stderr)
         c = result["coverage"]
-        print(f"RMS {result['rms_px']:.4f} px  fx {result['fx']:.2f} fy {result['fy']:.2f} cx {result['cx']:.2f} cy {result['cy']:.2f}  dist {np.round(result['distortion'], 5).tolist()}")
-        print(f"coverage {c['grid_cells']:.0%} of {GRID[0]}x{GRID[1]} cells, hull {c['hull_area']:.0%} of the image")
+        print(f"RMS {result['rms_px']:.4f} px  fx {result['fx']:.2f} fy {result['fy']:.2f} cx {result['cx']:.2f} cy {result['cy']:.2f}  dist {np.round(result['distortion'], 5).tolist()}", file=sys.stderr)
+        print(f"coverage {c['grid_cells']:.0%} of {GRID[0]}x{GRID[1]} cells, hull {c['hull_area']:.0%} of the image", file=sys.stderr)
     for w in warnings:
         print(f"WARNING: {w}", file=sys.stderr)
     if reasons:
@@ -224,7 +233,7 @@ def main(argv=None):
     calibration_id = hashlib.sha256((digest + json.dumps(spec, sort_keys=True) + f"{width}x{height}{args.fix_k3}").encode()).hexdigest()[:8]
     text = json.dumps(contract(result, width, height, calibration_id, args, spec, args.input, skipped), indent=2)
     if args.out:
-        Path(args.out).write_text(text); print(f"intrinsics {calibration_id} written to {args.out}")
+        Path(args.out).write_text(text); print(f"intrinsics {calibration_id} written to {args.out}", file=sys.stderr)
     else:
         print(text)
     return 0

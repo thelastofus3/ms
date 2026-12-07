@@ -364,8 +364,7 @@ export class RoomRenderer {
   setPeople(observations: WorldPerson[], fresh = true) {
     if (!this.manifest?.ready) return;
     const current = new Set<string>(), valid = observations.filter(person => [person.position.x, person.position.y, person.position.z, person.confidence, person.expiresAt].every(Number.isFinite) && person.expiresAt > Date.now());
-    this.display.push(valid, Date.now(), fresh);
-    if (fresh && valid.length) this.fixRate.tick(performance.now());
+    if (this.display.push(valid, Date.now(), fresh)) this.fixRate.tick(performance.now());
     for (const person of observations) {
       if (![person.position.x, person.position.y, person.position.z, person.confidence, person.expiresAt].every(Number.isFinite) || person.expiresAt <= Date.now()) continue;
       current.add(person.id);

@@ -93,8 +93,9 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
       const now = Date.now(), local = sharedPeople(jobId).observations(now), seen = [...local, ...remote.filter(camera => camera.expiresAt > now && !local.some(own => own.cameraId === camera.cameraId))];
       let fresh = false;
       for (const camera of seen) if (camera.capturedAt !== undefined && camera.capturedAt > (newest.get(camera.cameraId) ?? -Infinity) + 100) { newest.set(camera.cameraId, camera.capturedAt); cameraRate.tick(now); fresh = true; }
-      // One marker per person: cameras that see the same person are combined where their views cross.
-      const observations = fusion.current.update(seen, now);
+      // One marker per person: cameras that see the same person are combined where their views cross. Each camera keeps the
+      // capture time of its newest frame, so a person's `measuredAt` advances only when a camera that sees them has a new one.
+      const observations = fusion.current.update(seen.map(camera => camera.capturedAt === undefined ? camera : { ...camera, capturedAt: newest.get(camera.cameraId) ?? camera.capturedAt }), now);
       renderer.current?.setPeople(observations, fresh); setPeople(observations); setCameraCount(seen.length); setTrackingError(seen.length ? "" : failure);
     };
     // Shown the moment a camera here has a new frame, not at the next quarter-second poll.

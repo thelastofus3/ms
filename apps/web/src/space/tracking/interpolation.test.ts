@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { COAST } from "./motion";
+import { PeopleFusion, type CameraObservation } from "./fusion";
 import { MAX_DELAY_MS, PoseInterpolator, RateMeter, SNAP_METERS } from "./interpolation";
 
 const at = (x: number, z = 0) => [{ id: "a", position: { x, z } }];
@@ -58,6 +59,32 @@ describe("PoseInterpolator", () => {
   it("a repeated snapshot without new measurements moves nobody", () => {
     const p = new PoseInterpolator("off"); p.push(at(0), 0); p.push(at(0.3), 250, false);
     expect(p.sample("a", 250)!.x).toBe(0);
+  });
+  it("with two cameras at different rates a person seen by one is re-fixed only by that camera's frames", () => {
+    // Camera A (every 200 ms) follows someone walking near it; camera B (every 600 ms) alone sees a person on the far side.
+    const fusion = new PeopleFusion(), p = new PoseInterpolator("off"), latest = new Map<string, CameraObservation>(), fixed = new Map<string, number[]>();
+    const frame = (cameraId: string, center: { x: number; z: number }, x: number, z: number, t: number): CameraObservation =>
+      ({ cameraId, name: cameraId, center, capturedAt: t, expiresAt: t + 3000, people: [{ id: "1", position: { x, y: 0, z }, confidence: 0.9, positionMethod: "floor" }] });
+    const events = [...Array.from({ length: 16 }, (_, k) => ({ t: 200 * k, camera: "A" })), ...Array.from({ length: 6 }, (_, k) => ({ t: 600 * k + 50, camera: "B" }))].sort((a, b) => a.t - b.t);
+    for (const { t, camera } of events) {
+      latest.set(camera, camera === "A" ? frame("A", { x: -3, z: 0 }, -2 + t / 1000, 0, t) : frame("B", { x: 3, z: 4 }, 2.5, 3 + t / 10000, t));
+      const people = fusion.update([...latest.values()], t), before = new Map(people.map(person => [person.id, p.sample(person.id, t)]));
+      p.push(people, t);
+      for (const person of people) if (before.get(person.id) && JSON.stringify(before.get(person.id)) !== JSON.stringify(p.sample(person.id, t)) || !before.get(person.id)) fixed.set(person.id, [...fixed.get(person.id) ?? [], t]);
+    }
+    const far = fusion.update([...latest.values()], 3000).find(person => person.position.x > 1)!, near = fusion.update([...latest.values()], 3000).find(person => person.position.x < 1)!;
+    expect(far.measuredAt).toBe(3050);
+    expect(p.interval(far.id)).toBe(600);
+    expect(fixed.get(far.id)!.every(t => t % 600 === 50)).toBe(true);
+    expect(p.interval(near.id)).toBeLessThanOrEqual(200);
+  });
+  it("a person whose measurement time did not advance is not a new fix", () => {
+    const p = new PoseInterpolator("off"), person = (x: number, measuredAt: number) => [{ id: "a", position: { x, z: 0 }, measuredAt }];
+    expect(p.push(person(0, 100), 100)).toBe(1);
+    expect(p.push(person(0.2, 100), 300)).toBe(0);
+    expect(p.sample("a", 300)!.x).toBe(0);
+    expect(p.push(person(0.4, 400), 450)).toBe(1);
+    expect(p.sample("a", 450)!.x).toBe(0.4);
   });
 });
 

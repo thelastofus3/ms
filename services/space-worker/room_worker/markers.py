@@ -108,7 +108,9 @@ def detect(image, dictionary):
 
 
 def camera_intrinsics(intrinsics, size):
-    """K, distortion (k1,k2,p1,p2,k3) at the image size. Accepts the contract form (model, width, height, distortion list) or k1/k2 keys."""
+    """K, distortion (k1,k2,p1,p2,k3) at the image size. Contract form (model, width, height, distortion list) or k1/k2 keys; width and
+    height are required (K means nothing without the image size it was measured at). Same aspect within 0.5 %: fx,cx scale by
+    sx and fy,cy by sy; another aspect is another crop (INVALID_FRAME)."""
     if not isinstance(intrinsics, dict):
         raise LocalizationError("Marker localization needs this camera's calibrated lens (intrinsics). Calibrate it first.", "INTRINSICS_MISSING")
     if intrinsics.get("model", "opencv_pinhole") != "opencv_pinhole":
@@ -122,12 +124,17 @@ def camera_intrinsics(intrinsics, size):
     distortion = (distortion + [0.] * 5)[:5] if len(distortion) in (4, 5) or not distortion else None
     if distortion is None or not all(math.isfinite(x) for x in (fx, fy, cx, cy, *distortion)) or fx <= 0 or fy <= 0:
         raise LocalizationError("This camera's lens calibration is invalid. Calibrate it again.", "INTRINSICS_MISSING")
-    width, height = intrinsics.get("width"), intrinsics.get("height")
-    if width and height and (width, height) != tuple(size):
-        if abs(size[0] / width - size[1] / height) > .005 * size[0] / width:
-            raise LocalizationError("The camera image size or crop changed since its lens was calibrated. Calibrate it again.", "CALIBRATION_CHANGED")
-        scale = size[0] / width
-        fx, fy, cx, cy = fx * scale, fy * scale, (cx + .5) * scale - .5, (cy + .5) * scale - .5
+    try:
+        width, height = float(intrinsics["width"]), float(intrinsics["height"])
+    except (KeyError, TypeError, ValueError):
+        raise LocalizationError("This camera's lens calibration has no image size. Calibrate it again.", "INTRINSICS_MISSING") from None
+    if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+        raise LocalizationError("This camera's lens calibration has no image size. Calibrate it again.", "INTRINSICS_MISSING")
+    if (width, height) != tuple(size):
+        sx, sy = size[0] / width, size[1] / height
+        if abs(sx - sy) > .005 * sx:
+            raise LocalizationError("The camera intrinsics are for another crop of this camera. Calibrate this video mode.", "INVALID_FRAME")
+        fx, cx, fy, cy = fx * sx, (cx + .5) * sx - .5, fy * sy, (cy + .5) * sy - .5
     if not .1 * size[0] <= fx <= 20 * size[0] or not .1 * size[1] <= fy <= 20 * size[1] or not -.1 * size[0] <= cx <= 1.1 * size[0] or not -.1 * size[1] <= cy <= 1.1 * size[1]:
         raise LocalizationError("This camera's lens calibration does not match its image. Calibrate it again.", "INTRINSICS_MISSING")
     return np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]]), np.array(distortion)
@@ -266,6 +273,7 @@ def localize(image, marker_map, intrinsics, manifest, intrinsics_source="supplie
     k1, k2, p1, p2, k3 = map(float, dist)
     geometry = {"center": dict(zip("xyz", map(float, center))), "worldFromCamera": rotation.T.flatten().tolist(),
                 "intrinsics": {"fx": float(K[0, 0]), "fy": float(K[1, 1]), "cx": float(K[0, 2]), "cy": float(K[1, 2]), "k1": k1, "k2": k2, "p1": p1, "p2": p2, "k3": k3},
+                # The API accepts only "sfm" or "floor-points" here (AlignmentGeometry, tracking/types.ts); T11b adds "markers".
                 "source": "sfm", "inliers": int(use.sum()), "reprojectionErrorPx": rms, "method": METHOD, "inlierRatio": diagnostics["inlierRatio"],
                 "intrinsicsSource": intrinsics_source,
                 "localizedAt": dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")}

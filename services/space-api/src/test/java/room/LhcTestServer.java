@@ -135,7 +135,7 @@ final class LhcTestServer implements AutoCloseable {
         String requestId=UUID.randomUUID().toString().replace("-","");
         String path=ex.getRequestURI().getRawPath(),query=ex.getRequestURI().getRawQuery();
         String auth=ex.getRequestHeaders().getFirst("Authorization");
-        int status;
+        int status=500;
         try {
             ex.getResponseHeaders().set("Cache-Control","no-store");
             ex.getResponseHeaders().set("Vary","Origin, Authorization");
@@ -144,15 +144,21 @@ final class LhcTestServer implements AutoCloseable {
                 if(!delay.isZero()) Thread.sleep(delay.toMillis());
                 status=dispatch(ex,path,query,auth,body);
             } catch(Failure f) {
-                status=f.status;
-                if(f.status==401) ex.getResponseHeaders().set("WWW-Authenticate","Bearer");
-                var error=new LinkedHashMap<String,Object>();
-                error.put("code",f.code);error.put("message",f.code.substring(0,1)+f.code.substring(1).toLowerCase(Locale.ROOT).replace('_',' '));
-                error.put("retryable",f.status==429||f.status==503||f.status==504);error.put("request_id",requestId);
-                send(ex,f.status,Map.of("schema_version",1,"error",error));
-            } catch(InterruptedException e) { Thread.currentThread().interrupt();status=503; }
-        } finally { ex.close(); }
-        requests.add(new Request(ex.getRequestMethod(),path,query,auth!=null&&auth.startsWith("Bearer "),status));
+                status=f.status;sendError(ex,f.status,f.code,requestId);
+            } catch(InterruptedException e) { Thread.currentThread().interrupt();status=503;sendError(ex,503,"SERVICE_UNAVAILABLE",requestId); }
+        } finally {
+            // Recorded before the client can see the response end, so a test reading requests() right after a call sees it.
+            requests.add(new Request(ex.getRequestMethod(),path,query,auth!=null&&auth.startsWith("Bearer "),status));
+            ex.close();
+        }
+    }
+
+    private void sendError(HttpExchange ex,int status,String code,String requestId) throws IOException {
+        if(status==401) ex.getResponseHeaders().set("WWW-Authenticate","Bearer");
+        var error=new LinkedHashMap<String,Object>();
+        error.put("code",code);error.put("message",code.substring(0,1)+code.substring(1).toLowerCase(Locale.ROOT).replace('_',' '));
+        error.put("retryable",status==429||status==503||status==504);error.put("request_id",requestId);
+        send(ex,status,Map.of("schema_version",1,"error",error));
     }
 
     private int dispatch(HttpExchange ex,String path,String query,String auth,byte[] body) throws IOException {

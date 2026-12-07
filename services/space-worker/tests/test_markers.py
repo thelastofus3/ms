@@ -145,7 +145,7 @@ class MarkerLocalizationTest(unittest.TestCase):
         half = {**intrinsics(), "width": 640, "height": 360, "fx": 450., "fy": 450., "cx": 319.25, "cy": 179.25}
         self.assertPose(localize(image, marker_map(TAGS), half, MANIFEST))
         cropped = {**intrinsics(), "width": 1280, "height": 960}
-        self.assertEqual(self.code(lambda: localize(image, marker_map(TAGS), cropped, MANIFEST)).code, "CALIBRATION_CHANGED")
+        self.assertEqual(self.code(lambda: localize(image, marker_map(TAGS), cropped, MANIFEST)).code, "INVALID_FRAME")
         self.assertEqual(self.code(lambda: localize(image, marker_map(TAGS), {**intrinsics(), "model": "fisheye"}, MANIFEST)).code, "INTRINSICS_MISSING")
 
     def test_two_coplanar_tags_seen_obliquely(self):
@@ -256,8 +256,15 @@ class MarkerLocalizationTest(unittest.TestCase):
                 self.assertTrue(np.allclose(contract_pose(case, case["floorY"]), case["T_world_from_camera"], atol=1e-9))
 
     def test_intrinsics_forms(self):
-        K, dist = camera_intrinsics({"fx": 900, "fy": 900, "cx": 640, "cy": 360, "k1": -.1, "k2": .01}, SIZE)
+        K, dist = camera_intrinsics({"width": SIZE[0], "height": SIZE[1], "fx": 900, "fy": 900, "cx": 640, "cy": 360, "k1": -.1, "k2": .01}, SIZE)
         self.assertTrue(np.allclose(dist, [-.1, .01, 0, 0, 0]))
+        for missing in ("width", "height"):
+            sized = {key: value for key, value in intrinsics().items() if key != missing}
+            self.assertEqual(self.code(lambda: camera_intrinsics(sized, SIZE)).code, "INTRINSICS_MISSING")
+        # x and y scale separately within the 0.5 % aspect tolerance: 1282x721 -> 1280x720.
+        K, _ = camera_intrinsics({**intrinsics(), "width": 1282, "height": 721, "fx": 900., "fy": 901., "cx": 640.5, "cy": 360.}, SIZE)
+        sx, sy = 1280 / 1282, 720 / 721
+        self.assertTrue(np.allclose([K[0, 0], K[0, 2], K[1, 1], K[1, 2]], [900 * sx, 641 * sx - .5, 901 * sy, 360.5 * sy - .5]))
         self.assertEqual(self.code(lambda: camera_intrinsics({**intrinsics(), "distortion": [0, 0, 0]}, SIZE)).code, "INTRINSICS_MISSING")
         self.assertEqual(self.code(lambda: camera_intrinsics({**intrinsics(), "fx": math.nan}, SIZE)).code, "INTRINSICS_MISSING")
 

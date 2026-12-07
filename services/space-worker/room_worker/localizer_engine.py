@@ -205,19 +205,23 @@ class Engine:
                 raise
 
     # Room maps ----------------------------------------------------------------------------------------------------
-    def open_map(self, attempt, lease):
-        """(MapCache, "warm" | "cold"). A missing cache is built (SIFT + retrieval only) in a bounded child process."""
+    def open_map(self, attempt, lease, methods=METHODS):
+        """(MapCache, "warm" | "cold"). A missing cache is built (SIFT + retrieval only) in a bounded child process.
+
+        Warm (the short budget) needs everything the requested methods read: the learned matcher also needs the prewarmed ALIKED
+        subset (`aliked.json`); without it the learned stage extracts reference features itself and gets the cold budget.
+        """
         attempt = Path(attempt)
         key = map_cache.cache_key(attempt)
         folder = map_cache.directory(self.root, attempt, key)
-        if folder in self.maps and (folder / "ready.json").is_file():
+        ready = (folder / "ready.json").is_file()
+        state = "warm" if ready and (tuple(methods) == ("sift_pnp",) or (folder / "aliked.json").is_file()) else "cold"
+        self.budget(lease, self.warm_seconds if state == "warm" else self.cold_seconds)
+        if folder in self.maps and ready:
             self.maps.move_to_end(folder)
             self.maps[folder].touch()
-            self.budget(lease, self.warm_seconds)
-            return self.maps[folder], "warm"
-        state = "warm" if (folder / "ready.json").is_file() else "cold"
-        self.budget(lease, self.warm_seconds if state == "warm" else self.cold_seconds)
-        if state == "cold":
+            return self.maps[folder], state
+        if not ready:
             with tempfile.TemporaryDirectory(prefix="room-map-cache-") as temporary:
                 temporary = Path(temporary)
                 loc.run_command([sys.executable, "-m", "room_worker.map_cache", "build", attempt, "--root", self.root,
@@ -258,7 +262,7 @@ class Engine:
             raise ValueError("No supported localization method")
         lease.stage("load_room_map")
         size = loc.check_frame(frame, live_size)
-        cache, state = self.open_map(attempt, lease)
+        cache, state = self.open_map(attempt, lease, methods)
         try:
             result = self.run(cache, frame, size, live_size, manifest, lease, methods)
         except loc.LocalizationError as error:
@@ -342,8 +346,11 @@ class Engine:
             lease.stage("validate_pose")
             better = loc.validated_registration(refined, pixels, manifest, size, live_size, strong=strong, room_points=points, references_checked=checked)
         except loc.LocalizationError as error:
-            if error.code in ("CANCELLED", "WORKER_TIMEOUT"):
+            # Only the refinement's own (<= 5 s) limit ran out: the validated first pose stands. Cancellation or the request's
+            # deadline still end the request.
+            if error.code == "CANCELLED":
                 raise
+            lease.check()
             return accepted
         return better if better["diagnostics"]["inliers"] > accepted["diagnostics"]["inliers"] else accepted
 
@@ -352,7 +359,8 @@ class Engine:
         name = lambda image_id: str(cache.names[cache.index[image_id]])
         by_verified = sorted(((c[0], name(i)) for i, c in counts.items() if c[0]), reverse=True)[:4]
         by_raw = sorted(((c[1], name(i)) for i, c in counts.items() if c[1]), reverse=True)[:16]
-        cached = sorted(path.stem for path in (cache.folder / "aliked").glob("*.npz")) if (cache.folder / "aliked.json").is_file() else []
+        # Only finished per-view files ("<image id>.npz"); hidden ".<id>.<pid>.tmp.npz" files are writes in progress or leftovers.
+        cached = sorted(path.stem for path in (cache.folder / "aliked").glob("[0-9]*.npz") if path.stem.isdigit())             if (cache.folder / "aliked.json").is_file() else []
         pool = sorted(name(int(i)) for i in cached if int(i) in cache.index) or sorted(str(value) for value in cache.names)
         spread = pool[::max(1, len(pool) // 32)]
         return list(dict.fromkeys([n for _, n in by_verified] + [n for _, n in by_raw] + spread + [name(i) for i in ranked]))[:LEARNED_LIMIT]

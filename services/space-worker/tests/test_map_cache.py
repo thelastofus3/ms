@@ -51,6 +51,53 @@ class MapCacheTests(unittest.TestCase):
         self.assertEqual(map_cache.status(self.cache_root, self.attempt), "sift")
         self.assertEqual(folder, map_cache.directory(self.cache_root, self.attempt, map_cache.cache_key(self.attempt)))
 
+    def test_a_preempted_aliked_build_resumes_with_the_views_it_already_wrote(self):
+        from PIL import Image
+        images = self.attempt / "dataset/images"
+        images.mkdir(parents=True, exist_ok=True)
+        for index in range(6):
+            Image.new("RGB", (640, 480)).save(images / f"{index:05d}.jpg")
+        extracted, calls = [], []
+
+        class Models:
+            def extract(self, path):
+                extracted.append(Path(path).name)
+                return np.zeros((5, 2), np.float32), np.zeros((5, 128), np.float32), np.array([640, 480])
+
+        def stop():
+            calls.append(1)
+            if len(calls) == 3:
+                raise LocalizationError("stopped", "CANCELLED")
+        folder = map_cache.build(self.attempt, self.cache_root)
+        (folder / "aliked").mkdir()
+        (folder / "aliked/.4.999999.tmp.npz").write_bytes(b"partial")
+        with self.assertRaises(LocalizationError):
+            map_cache.build(self.attempt, self.cache_root, check=stop, with_aliked=True, models=Models())
+        self.assertEqual((len(extracted), map_cache.status(self.cache_root, self.attempt)), (2, "sift"))
+        map_cache.build(self.attempt, self.cache_root, with_aliked=True, models=Models())
+        self.assertEqual(sorted(extracted), sorted(path.name for path in images.iterdir()))
+        self.assertEqual(map_cache.status(self.cache_root, self.attempt), "full")
+        self.assertEqual(sorted(path.name for path in (folder / "aliked").iterdir()), [f"{i}.npz" for i in range(1, 7)])
+
+    def test_sigterm_during_a_build_removes_the_partial_folder(self):
+        import signal
+        import subprocess
+        import sys
+        script = ("import sys, time; from pathlib import Path; from room_worker import map_cache\n"
+                  "def slow(attempt, files, folder, key, progress, check):\n"
+                  "    (Path(sys.argv[3]) / 'started').touch(); time.sleep(60)\n"
+                  "map_cache.build_sift = slow\n"
+                  "map_cache.main(['build', sys.argv[1], '--root', sys.argv[2]])\n")
+        package = str(Path(map_cache.__file__).resolve().parent.parent)
+        process = subprocess.Popen([sys.executable, "-c", script, str(self.attempt), str(self.cache_root), str(self.root)],
+                                   env={**os.environ, "PYTHONPATH": package}, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        while not (self.root / "started").exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=10), 143)
+        self.assertEqual(list(self.cache_root.glob("*/*/*.building-*")), [])
+
     def test_source_database_is_opened_read_only_in_place(self):
         database = self.attempt / "dataset/colmap/database.db"
         before = (database.stat().st_mtime_ns, database.read_bytes())

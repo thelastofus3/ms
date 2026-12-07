@@ -28,7 +28,7 @@ const HORIZON_INTERVALS = 1.5;
 const FIX_SIGMA = 0.12;
 
 type Fix = { x: number; z: number; t: number };
-type Track = { fixes: Fix[]; intervals: number[]; motion: Motion; offset: { x: number; z: number } };
+type Track = { fixes: Fix[]; intervals: number[]; motion: Motion; offset: { x: number; z: number }; measuredAt?: number };
 const median = (values: number[]) => { if (!values.length) return NaN; const s = [...values].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
 
 /** Per person: where to draw them at any moment from the fixes received so far. Times in ms, positions on the floor plan. */
@@ -36,17 +36,21 @@ export class PoseInterpolator {
   private tracks = new Map<string, Track>();
   constructor(public mode: DisplayMode = DEFAULT_DISPLAY_MODE) {}
   /**
-   * The people shown now. `fresh` false means no camera measured anything new since the last call (the same snapshot
-   * polled again): positions then stay as they are, only people who are gone are dropped.
+   * The people shown now; returns how many got a new fix. `fresh` false means no camera measured anything new since the
+   * last call (the same snapshot polled again): positions then stay as they are, only people who are gone are dropped.
+   * A person whose `measuredAt` has not advanced is not a new fix either: with several cameras, one camera's frame
+   * re-fuses everybody, also people only another camera sees.
    */
-  push(people: { id: string; position: { x: number; z: number } }[], now: number, fresh = true): void {
+  push(people: { id: string; position: { x: number; z: number }; measuredAt?: number }[], now: number, fresh = true): number {
     const present = new Set(people.map(person => person.id));
     for (const id of this.tracks.keys()) if (!present.has(id)) this.tracks.delete(id);
+    let updated = 0;
     for (const person of people) {
       const { x, z } = person.position; if (![x, z].every(Number.isFinite)) continue;
-      const track = this.tracks.get(person.id);
-      if (!track) { this.tracks.set(person.id, { fixes: [{ x, z, t: now }], intervals: [], motion: new Motion(x, z, FIX_SIGMA), offset: { x: 0, z: 0 } }); continue; }
-      if (!fresh) continue;
+      const track = this.tracks.get(person.id), measuredAt = person.measuredAt;
+      if (!track) { this.tracks.set(person.id, { fixes: [{ x, z, t: now }], intervals: [], motion: new Motion(x, z, FIX_SIGMA), offset: { x: 0, z: 0 }, measuredAt }); updated++; continue; }
+      if (!fresh || measuredAt !== undefined && track.measuredAt !== undefined && measuredAt <= track.measuredAt) continue;
+      track.measuredAt = measuredAt; updated++;
       const last = track.fixes[track.fixes.length - 1], gap = now - last.t;
       if (gap <= 0) { Object.assign(last, { x, z }); track.motion.reset(x, z, FIX_SIGMA); continue; }
       const shown = this.sample(person.id, now)!, jump = Math.hypot(x - shown.x, z - shown.z) > SNAP_METERS;
@@ -57,6 +61,7 @@ export class PoseInterpolator {
       track.offset = jump ? { x: 0, z: 0 } : { x: shown.x - x, z: shown.z - z };
       track.fixes = [last, { x, z, t: now }];
     }
+    return updated;
   }
   /** Median time between fixes of this person, ms. */
   interval(id: string): number { return median(this.tracks.get(id)?.intervals ?? []); }

@@ -68,7 +68,10 @@ export type WorldPerson = PositionQuality & { id: string; label: string; positio
   /** Top of the head above the floor for a person whose body could not be read; see `TrackedPerson.crownHeight`. */
   crownHeight?: number;
   /** The recognised person's own avatar; absent for people nobody recognised. */
-  avatarId?: string };
+  avatarId?: string;
+  /** Capture time of the newest camera frame behind this marker (ms). Unchanged means no new measurement of this person,
+   * even when another camera has just delivered a frame. */
+  measuredAt?: number };
 export type LiveCameraState = {
   jobId: string; name: string; cameraRunning: boolean;
   detectionState: "idle" | "loading" | "running" | "paused" | "failed";

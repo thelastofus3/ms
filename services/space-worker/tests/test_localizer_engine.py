@@ -76,6 +76,53 @@ class EngineTests(unittest.TestCase):
         self.localize(lease)
         self.assertAlmostEqual(lease.deadline - lease.claimed, self.engine.warm_seconds)
 
+    def test_learned_requests_need_the_aliked_subset_for_the_warm_budget(self):
+        both = ("sift_pnp", "aliked_lightglue_pnp")
+        self.localize()
+        lease = DeadlineLease(600)
+        self.localize(lease, methods=both)
+        self.assertAlmostEqual(lease.deadline - lease.claimed, self.engine.cold_seconds)
+        folder = map_cache.directory(self.engine.root, self.attempt, map_cache.cache_key(self.attempt))
+        (folder / "aliked.json").write_text("{}")
+        lease = DeadlineLease(600)
+        self.assertEqual(self.localize(lease, methods=both)["diagnostics"]["cache"], "warm")
+        self.assertAlmostEqual(lease.deadline - lease.claimed, self.engine.warm_seconds)
+
+    def refine_failing(self, code, lease=None):
+        solve, calls = Engine.solve, []
+
+        def failing(engine, *arguments):
+            calls.append(1)
+            if len(calls) > 1:
+                raise LocalizationError("refinement stopped", code)
+            return solve(engine, *arguments)
+        grow = lambda first, second: (np.vstack((first[0], first[0][:1] + .5)), np.vstack((first[1], first[1][:1])))
+        with patch.object(Engine, "solve", failing), patch.object(localizer_engine.learned, "distinct_union", grow):
+            result = self.localize(lease)
+        self.assertEqual(len(calls), 2)
+        return result
+
+    def test_a_refinement_timeout_keeps_the_validated_pose(self):
+        result = self.refine_failing("WORKER_TIMEOUT")
+        self.assertEqual(result["geometry"]["method"], "sift_pnp")
+        self.assertGreaterEqual(result["diagnostics"]["inliers"], 100)
+
+    def test_cancellation_during_refinement_still_ends_the_request(self):
+        with self.assertRaises(LocalizationError) as caught:
+            self.refine_failing("CANCELLED")
+        self.assertEqual(caught.exception.code, "CANCELLED")
+
+    def test_learned_order_ignores_temporary_feature_files(self):
+        cache, _ = self.engine.open_map(self.attempt, DeadlineLease(600))
+        folder = cache.folder / "aliked"
+        folder.mkdir()
+        for name in ("2.npz", ".3.123.tmp.npz", "notes.npz"):
+            (folder / name).write_bytes(b"")
+        (cache.folder / "aliked.json").write_text("{}")
+        names = self.engine.learned_order(cache, {}, [1, 4])
+        self.assertEqual(names[0], str(cache.names[cache.index[2]]))
+        self.assertIn(str(cache.names[cache.index[4]]), names)
+
     def test_unrelated_view_is_rejected_with_a_code(self):
         self.descriptors = map_cache.normalized(np.random.default_rng(9).integers(0, 120, self.descriptors.shape))
         with self.assertRaises(LocalizationError) as caught:

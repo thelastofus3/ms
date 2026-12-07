@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import shutil
+import signal
 import sqlite3
 import struct
 import sys
@@ -262,15 +263,26 @@ def build_sift(attempt, files, folder, key, progress, check):
                                         "focalPrior": focal, "builtAt": int(time.time() * 1000)})
 
 
+def remove_partial_files(folder):
+    """Temporary files of an interrupted writer (another process); finished per-view files stay and are reused."""
+    for partial in Path(folder).glob(".*.tmp*"):
+        if f".{os.getpid()}.tmp" not in partial.name:
+            partial.unlink(missing_ok=True)
+
+
 def build_aliked(cache, models, progress, check):
-    if models is None:
+    """Resumable: views already extracted by an earlier (preempted) build or by requests are read, not extracted again."""
+    remove_partial_files(cache.folder / "aliked")
+    subset = [int(cache.image_ids[i]) for i in diverse_subset(cache.centers, cache.forwards)]
+    missing = [image_id for image_id in subset if not (cache.folder / "aliked" / f"{image_id}.npz").is_file()]
+    if missing and models is None:
         from .localizer_engine import load_models
         models = load_models()
-    subset = [int(cache.image_ids[i]) for i in diverse_subset(cache.centers, cache.forwards)]
-    for index, image_id in enumerate(subset):
+    done = len(subset) - len(missing)
+    for index, image_id in enumerate(missing):
         check()
         cache.aliked(image_id, models)
-        progress(index + 1, len(subset), "room views", "Preparing learned room features")
+        progress(done + index + 1, len(subset), "room views", "Preparing learned room features")
     write_json(cache.folder / "aliked.json", {"views": len(subset), "builtAt": int(time.time() * 1000)})
 
 
@@ -422,6 +434,8 @@ def main(arguments):
         if progress_path and (completed == total or time.monotonic() - last[0] >= .5):
             last[0] = time.monotonic()
             write_json(progress_path, {"stage": "load_room_map", "completed": completed, "total": total, "unit": unit, "activity": activity})
+    # Preemption (SIGTERM) unwinds normally, so `finally` removes the partial build folder.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         build(options.attempt, options.root, progress=progress, with_aliked=options.aliked)
     except Exception as failure:
