@@ -56,6 +56,9 @@ export function CameraDeck({ jobId, active = true, onState, controlRef }: { jobI
     const abort = new AbortController();
     void lhcApi.rooms(abort.signal).then(async rooms => {
       if (abort.signal.aborted) return;
+      // The snapshot and tracking rates this room service allows (older services: the legacy one snapshot per 1.25 s).
+      try { await lhcApi.config(abort.signal); } catch { /* Keep the legacy pace. */ }
+      if (abort.signal.aborted) return;
       setLhcRooms(rooms);
       try {
         const linked = await lhcApi.linkedRoom(jobId, abort.signal);

@@ -56,10 +56,11 @@ class LhcClientTest {
         for(var r:server.requests()) { assertTrue(r.bearer());assertTrue(r.query()==null || r.query().equals("status=online")); }
     }
     @Test void snapshotsCarryTheContractHeadersAndAreSpacedPerCamera() {
+        var client=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,LhcClient.Settings.defaults().snapshots(1000,300));
         var first=client.snapshot("room-2","cam-3",false);
         assertEquals(255,first.jpeg()[0]&255);assertNotNull(first.frameId());assertEquals("ingest",first.timestampSource());assertEquals("mock-g0",first.geometryRevision());
         assertNotNull(Instant.parse(first.capturedAt()));
-        assertSame(first,client.snapshot("room-2","cam-3",false),"a preview within a second reuses the last frame");
+        assertSame(first,client.snapshot("room-2","cam-3",false),"a preview within the spacing window reuses the last frame");
         long before=System.nanoTime();var second=client.snapshot("room-2","cam-3",true);
         assertTrue(Duration.ofNanos(System.nanoTime()-before).toMillis()>=900);
         assertNotEquals(first.frameId(),second.frameId());
@@ -124,10 +125,11 @@ class LhcClientTest {
         var limited=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,"",3,10000,4);
         for(int i=0;i<3;i++)limited.state("room-2","cam-3");
         var rate=coded(HttpStatus.TOO_MANY_REQUESTS,"RATE_LIMITED",() -> limited.state("room-2","cam-3"));
-        assertTrue(rate.retryable);assertEquals("4",rate.getHeaders().getFirst("Retry-After"));
+        long after=Long.parseLong(rate.getHeaders().getFirst("Retry-After"));
+        assertTrue(rate.retryable);assertTrue(after==3 || after==4,"one token refills in 3.3 s: "+after);
         assertEquals(3,server.requests().size(),"the refused call never reached LHC");
         @SuppressWarnings("unchecked") var body=(Map<String,Object>)new ApiErrors().coded(rate).getBody();
-        assertEquals(4L,body.get("retryAfterSeconds"));assertEquals("RATE_LIMITED",body.get("code"));
+        assertEquals(after,body.get("retryAfterSeconds"));assertEquals("RATE_LIMITED",body.get("code"));
     }
     @Test void slowLhcAnswersAreCutAtTheDeadline() {
         server.responseDelay(Duration.ofSeconds(8));
@@ -152,7 +154,7 @@ class LhcClientTest {
         coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_BUSY",() -> client.snapshot("room-2","cam-3",false));
         assertTrue(Duration.ofNanos(System.nanoTime()-start).toMillis()<2300,"waits about 1.5 s, not for the whole fetch");
         var frame=first.get(10,TimeUnit.SECONDS);
-        Thread.sleep(LhcClient.SNAPSHOT_SPACING_MS);
+        Thread.sleep(client.snapshotSpacingMs);
         var second=CompletableFuture.supplyAsync(() -> client.snapshot("room-2","cam-3",false));
         Thread.sleep(200);
         assertSame(frame,client.snapshot("room-2","cam-3",false),"while the next fetch runs, the last frame is served");
@@ -162,6 +164,52 @@ class LhcClientTest {
         var first=coded(HttpStatus.SERVICE_UNAVAILABLE,"SOURCE_TIMEOUT",() -> client.snapshot("room-2","cam-4",false));
         assertSame(first,coded(HttpStatus.SERVICE_UNAVAILABLE,"SOURCE_TIMEOUT",() -> client.snapshot("room-2","cam-4",false)));
         assertEquals(1,server.requests().size());
+    }
+
+    @Test void defaultRatesFollowTheRealLhcLimitsOverOneKeptAliveConnection() {
+        // LHC: 13 snapshots per camera per second (test server: 429 closer than 77 ms), 800 requests per 10 s; we space by 100 ms.
+        assertEquals(100,client.snapshotSpacingMs);assertEquals(5,client.settings.trackingFps());assertEquals(600,client.settings.rateLimit());
+        long start=System.nanoTime();var ids=new HashSet<String>();
+        LhcClient.Snapshot last=null;
+        for(int i=0;i<6;i++)ids.add((last=client.snapshot("room-2","cam-3",true)).frameId());
+        long took=Duration.ofNanos(System.nanoTime()-start).toMillis();
+        assertEquals(6,ids.size());assertTrue(took>=500,"5 gaps of 100 ms: "+took);assertTrue(took<3000,"not the old 1 s spacing: "+took);
+        assertTrue(server.requests().stream().noneMatch(r -> r.status()==429));
+        assertEquals(1,server.requests().stream().map(LhcTestServer.Request::remotePort).distinct().count(),"sequential calls reuse one connection");
+        // Previews polled faster than the spacing get the same frame from memory instead of another LHC request.
+        assertSame(last,client.snapshot("room-2","cam-3",false));assertSame(last,client.snapshot("room-2","cam-3",false));
+        assertEquals(6,server.requests().size());
+    }
+    @Test void frameDifferenceIgnoresAPersonButNotATurnedCamera() throws Exception {
+        byte[] base=LhcTestServer.pattern(640,360,0),turned=LhcTestServer.pattern(640,360,60),again=LhcTestServer.pattern(640,360,0);
+        assertTrue(LhcClient.difference(base,again)<1);
+        assertTrue(LhcClient.difference(base,turned)>20,"turned: "+LhcClient.difference(base,turned));
+        var image=javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(base));var g=image.createGraphics();
+        g.setColor(java.awt.Color.RED);g.fillRect(300,100,70,200);g.dispose();
+        var out=new java.io.ByteArrayOutputStream();javax.imageio.ImageIO.write(image,"jpg",out);
+        assertTrue(LhcClient.difference(base,out.toByteArray())<3,"a person-sized change: "+LhcClient.difference(base,out.toByteArray()));
+    }
+    @Test void aCommandedPtzCountsAsStillOnlyAfterItsRevisionSettledAndTheImageHolds() throws Exception {
+        var ptz=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,LhcClient.Settings.defaults().ptz(600,200,6));
+        server.commanded("cam-1","cmd-1",0.13);
+        assertEquals("commanded",ptz.state("room-1","cam-1").path("ptz").path("source").asText());
+        var early=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> ptz.verifyCommanded("room-1","cam-1","cmd-1"));
+        assertTrue(early.getReason().startsWith("PTZ was moved recently; waiting for it to settle ("),early.getReason());assertEquals("1",early.getHeaders().getFirst("Retry-After"));
+        Thread.sleep(650);
+        var frames=ptz.verifyCommanded("room-1","cam-1","cmd-1");
+        assertEquals(2,frames.size());assertNotEquals(frames.get(0).frameId(),frames.get(1).frameId());
+        assertTrue(Instant.parse(frames.get(1).capturedAt()).toEpochMilli()-Instant.parse(frames.get(0).capturedAt()).toEpochMilli()>=150);
+        // Another commanded pose starts the wait again; an image still turning restarts it after the wait.
+        server.commanded("cam-1","cmd-2",0.4).view("cam-1",0,40);ptz.state("room-1","cam-1");
+        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> ptz.verifyCommanded("room-1","cam-1","cmd-2"));
+        Thread.sleep(650);
+        var turning=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> ptz.verifyCommanded("room-1","cam-1","cmd-2"));
+        assertTrue(turning.getReason().startsWith("The PTZ camera's image is still changing"),turning.getReason());
+        server.view("cam-1",0,0);
+        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> ptz.verifyCommanded("room-1","cam-1","cmd-2"));
+        Thread.sleep(650);
+        assertEquals(2,ptz.verifyCommanded("room-1","cam-1","cmd-2").size());
+        assertTrue(server.requests().stream().noneMatch(r -> r.status()==429));
     }
 
     Path write(String name,String value) {

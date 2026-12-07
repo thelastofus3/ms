@@ -120,9 +120,11 @@ public class TrackingController {
         if(geometry==null)throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera has no current image geometry (no frames). Retry when it is online.",true);
         if(!geometry.equals(body.geometryRevision()))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CALIBRATION_CHANGED","The LHC camera's image geometry changed since the snapshot these points were matched on. Take a new snapshot and match again.",false);
-        String ptz=LhcAlignmentController.still(state);
+        var pose=LhcAlignmentController.ptz(state);String ptz=pose==null ? null:pose.revision();
         if(ptz!=null && body.ptzStateRevision()!=null && !ptz.equals(body.ptzStateRevision()))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING","The PTZ camera moved since the snapshot these points were matched on. Take a new snapshot and match again.",true);
+        // A commanded PTZ camera: settled for ptz-settle-ms and its current image unchanged (LHC only knows where it was sent).
+        if(pose!=null && pose.commanded())lhc.verifyCommanded(room,camera,ptz);
         return new Source("lhc",room,camera,geometry,ptz);
     }
     private static ApiErrors.Coded savedTwice() { return new ApiErrors.Coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED","This LHC camera is already saved in this room. Update that camera instead.",false); }

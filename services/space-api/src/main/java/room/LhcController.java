@@ -21,6 +21,7 @@ public class LhcController {
     private final LhcClient lhc;
     public record LinkRequest(String lhcRoomId) {}
     public record StreamRequest(String preferred_transport) {}
+    @org.springframework.beans.factory.annotation.Value("${room.localizer.enabled:true}") boolean localizerEnabled=true;
 
     public LhcController(JdbcTemplate db,LhcClient lhc) { this.db=db;this.lhc=lhc; }
 
@@ -52,6 +53,15 @@ public class LhcController {
         return room;
     }
 
+    /** Whether this server locates cameras automatically (a localizer runs); without one the web offers floor points only. Any account. */
+    @GetMapping("/v1/rooms/tracking/config")
+    public Map<String,Object> trackingConfig() { return Map.of("localizerEnabled",localizerEnabled); }
+    /** Rates the browser polls the snapshot proxy at: the server's per-camera spacing and the tracking rate (frames per second). */
+    @GetMapping("/v1/rooms/lhc/config")
+    public Map<String,Object> config(HttpServletRequest request) {
+        lhc.requireAccount(request);
+        return Map.of("snapshotIntervalMs",lhc.settings.snapshotIntervalMs(),"trackingFps",lhc.settings.trackingFps(),"localizerEnabled",localizerEnabled);
+    }
     @GetMapping("/v1/rooms/lhc/rooms")
     public JsonNode rooms(HttpServletRequest request) { lhc.requireAccount(request);return lhc.rooms(); }
     @GetMapping("/v1/rooms/lhc/rooms/{room}/cameras")
@@ -70,6 +80,9 @@ public class LhcController {
         headers.setContentType(MediaType.IMAGE_JPEG);headers.setCacheControl(CacheControl.noStore());
         if(frame.frameId()!=null)headers.set("X-Frame-Id",frame.frameId());
         if(frame.capturedAt()!=null)headers.set("X-Capture-Timestamp",frame.capturedAt());
+        // Age of the frame when this proxy answers (LHC capture/ingest time vs this server's clock), for the browser's diagnostics.
+        try { if(frame.capturedAt()!=null)headers.set("X-Frame-Age-Ms",Long.toString(System.currentTimeMillis()-java.time.Instant.parse(frame.capturedAt()).toEpochMilli())); }
+        catch(java.time.format.DateTimeParseException ignored) { /* No age without a parseable capture time. */ }
         if(frame.timestampSource()!=null)headers.set("X-Timestamp-Source",frame.timestampSource());
         if(frame.geometryRevision()!=null)headers.set("X-Geometry-Revision",frame.geometryRevision());
         if(frame.ptzStateRevision()!=null)headers.set("X-PTZ-State-Revision",frame.ptzStateRevision());

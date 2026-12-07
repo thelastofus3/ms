@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { lhcError, type LhcFrame } from "./lhc";
-import { LhcSnapshotSource, SNAPSHOT_INTERVAL_MS } from "./videoSource";
+import { LEGACY_RATES, lhcError, setRates, type LhcFrame } from "./lhc";
+import { LhcSnapshotSource } from "./videoSource";
 
-const frame = (id: number, geometryRevision = "g1"): LhcFrame => ({ blob: new Blob(), frameId: `f${id}`, capturedAt: null, timestampSource: "ingest", geometryRevision, ptzStateRevision: null });
+/** Pace of an older room service (no /lhc/config): one snapshot per 1.25 s. */
+const SNAPSHOT_INTERVAL_MS = LEGACY_RATES.snapshotIntervalMs;
+const frame = (id: number, geometryRevision = "g1", ageMs: number | null = null): LhcFrame => ({ blob: new Blob(), frameId: `f${id}`, capturedAt: null, timestampSource: "ingest", geometryRevision, ptzStateRevision: null, ageMs });
 function harness(fetchFrame: (signal: AbortSignal) => Promise<LhcFrame>, extra: Partial<ConstructorParameters<typeof LhcSnapshotSource>[0]> = {}) {
   const track = { stop: vi.fn(), onended: null as unknown };
   const drawImage = vi.fn(), closed = vi.fn(), surface = { width: 0, height: 0, getContext: () => ({ drawImage }), captureStream: () => ({ getTracks: () => [track] }) as unknown as MediaStream };
@@ -12,10 +14,49 @@ function harness(fetchFrame: (signal: AbortSignal) => Promise<LhcFrame>, extra: 
 }
 
 describe("LHC snapshot source", () => {
-  beforeEach(() => { vi.useFakeTimers(); });
-  afterEach(() => { vi.useRealTimers(); });
+  beforeEach(() => { vi.useFakeTimers(); setRates(null); });
+  afterEach(() => { vi.useRealTimers(); setRates(null); });
 
-  it("polls at most once per second and paints each frame", async () => {
+  it("polls at the advertised tracking rate, spaced from the end of the previous request, one request at a time", async () => {
+    setRates({ snapshotIntervalMs: 100, trackingFps: 5 });
+    let id = 0, inFlight = 0, most = 0; const started: number[] = [], ended: number[] = [];
+    const fetchFrame = vi.fn(async () => {
+      started.push(Date.now()); most = Math.max(most, ++inFlight);
+      await new Promise(resolve => setTimeout(resolve, id % 3 === 0 ? 450 : 50));
+      inFlight--; ended.push(Date.now()); return frame(++id);
+    });
+    const { source, frames } = harness(fetchFrame);
+    const starting = source.start(); await vi.advanceTimersByTimeAsync(450); await starting;
+    expect(source.interval).toBe(200);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(most).toBe(1);
+    for (let i = 1; i < started.length; i++) expect(started[i] - ended[i - 1]).toBeGreaterThanOrEqual(200);
+    expect(fetchFrame.mock.calls.length).toBeGreaterThanOrEqual(12);
+    expect(frames.length).toBe(fetchFrame.mock.calls.length - (inFlight ? 1 : 0));
+    source.stop();
+  });
+
+  it("never polls faster than the room service's spacing, and an explicit rate is kept", async () => {
+    setRates({ snapshotIntervalMs: 300, trackingFps: 10 });
+    expect(harness(async () => frame(1)).source.interval).toBe(300);
+    setRates({ snapshotIntervalMs: 100, trackingFps: 10 });
+    expect(harness(async () => frame(1), { intervalMs: 500 }).source.interval).toBe(500);
+  });
+
+  it("skips repeated frame ids and keeps frame ages for diagnostics", async () => {
+    setRates({ snapshotIntervalMs: 100, trackingFps: 5 });
+    const ids = [1, 1, 1, 2, 2, 3]; let call = 0;
+    const { source, frames, drawImage } = harness(async () => frame(ids[Math.min(call++, ids.length - 1)], "g1", 100 + call * 10));
+    await source.start();
+    await vi.advanceTimersByTimeAsync(200 * 5 + 10);
+    expect(frames).toEqual(["f1", "f2", "f3"]);
+    expect(source.stats).toMatchObject({ frames: 3, duplicates: 3, lastAgeMs: 160 });
+    expect(source.stats.medianAgeMs).toBe(140);
+    expect(drawImage.mock.calls.length).toBeGreaterThanOrEqual(3);
+    source.stop();
+  });
+
+  it("polls at most once per 1.25 s with an older room service and paints each frame", async () => {
     let id = 0; const requested: number[] = [];
     const fetchFrame = vi.fn(async () => { requested.push(Date.now()); return frame(++id); });
     const { source, surface, frames } = harness(fetchFrame);

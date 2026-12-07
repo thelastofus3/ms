@@ -106,6 +106,11 @@ ROOM_UPLOAD_TTL_HOURS=24
 # ROOM_LHC_TOKEN_FILE=/path/to/lhc-token
 # Non-admin usernames allowed to use LHC cameras (comma-separated; administrators always are).
 # ROOM_LHC_ACCOUNTS=
+# Browser tracking rate of LHC cameras (frames/s) and the per-camera snapshot spacing of the proxy (ms).
+# ROOM_LHC_TRACKING_FPS=5
+# ROOM_LHC_SNAPSHOT_INTERVAL_MS=100
+# false while this server has no camera localizer: automatic locate is refused and the web offers floor points.
+# ROOM_LOCALIZER_ENABLED=true
 EOF
   )
   log "Admin account: admin / $admin   (stored in $ENVFILE)"
@@ -191,7 +196,9 @@ start_api() {
     ROOM_AUTH_TRUSTED_PROXIES=127.0.0.1 \
     ROOM_S3_ENDPOINT="http://127.0.0.1:$S3_PORT" ROOM_S3_PUBLIC_ENDPOINT="$PUBLIC_URL" \
     ROOM_LHC_BASE_URL="${ROOM_LHC_BASE_URL:-}" ROOM_LHC_TOKEN_FILE="${ROOM_LHC_TOKEN_FILE:-}" ROOM_LHC_FRESHNESS_MS="${ROOM_LHC_FRESHNESS_MS:-2000}" \
-    ROOM_LOCALIZER_ENABLED="$(localizer_ready && echo true || echo false)"     ROOM_LHC_ACCOUNTS="${ROOM_LHC_ACCOUNTS:-}" ROOM_LHC_RATE_LIMIT="${ROOM_LHC_RATE_LIMIT:-50}" ROOM_LHC_MAX_CONCURRENT="${ROOM_LHC_MAX_CONCURRENT:-4}" \
+    ROOM_LHC_ACCOUNTS="${ROOM_LHC_ACCOUNTS:-}" ROOM_LHC_RATE_LIMIT="${ROOM_LHC_RATE_LIMIT:-600}" ROOM_LHC_MAX_CONCURRENT="${ROOM_LHC_MAX_CONCURRENT:-4}" \
+    ROOM_LHC_SNAPSHOT_INTERVAL_MS="${ROOM_LHC_SNAPSHOT_INTERVAL_MS:-100}" ROOM_LHC_TRACKING_FPS="${ROOM_LHC_TRACKING_FPS:-5}" \
+    ROOM_LOCALIZER_ENABLED="$(localizer_ready && echo true || echo false)" \
     SERVER_TOMCAT_THREADS_MAX="${ROOM_API_THREADS:-32}" SERVER_TOMCAT_THREADS_MIN_SPARE=4 \
     java -Xms128m -Xmx"$API_HEAP" -XX:MaxMetaspaceSize=256m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
       -Djava.io.tmpdir="$TMPDIR" -jar "$JAR"

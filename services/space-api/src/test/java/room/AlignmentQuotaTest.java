@@ -154,6 +154,22 @@ class AlignmentQuotaTest {
         controller.status(job,id,request);
         assertTrue(allocations.isEmpty());
     }
+    @Test void periodicSweepDeletesFramesNobodyPollsForAnymore() {
+        UUID failed=frame("FAILED",false),cancelled=frame("CANCELLED",false),applied=frame("APPLIED",false),live=frame("QUEUED",false),old=frame("QUEUED",false);
+        db.update("UPDATE room_camera_alignments SET created_at=? WHERE id=?",java.sql.Timestamp.from(java.time.Instant.now().minusSeconds(7200)),old);
+        controller.sweepFrames();
+        for(UUID id:List.of(failed,cancelled,applied,old))
+            assertNotNull(db.queryForObject("SELECT frame_deleted_at FROM room_camera_alignments WHERE id=?",java.sql.Timestamp.class,id),"frame of "+id+" kept");
+        assertNull(db.queryForObject("SELECT frame_deleted_at FROM room_camera_alignments WHERE id=?",java.sql.Timestamp.class,live));
+        assertEquals(Set.of("camera-alignments/"+job+"/"+live+".jpg"),objects.keySet());assertEquals(objects.keySet(),allocations.keySet());
+    }
+    @Test void withoutALocalizerNoFrameIsStoredForAutomaticLocate() throws Exception {
+        controller.localizerEnabled=false;
+        var error=assertThrows(ApiErrors.Coded.class,() -> controller.create(job,body(),request));
+        assertEquals("LOCALIZER_UNAVAILABLE",error.code);assertEquals(409,error.getStatusCode().value());
+        assertTrue(objects.isEmpty());assertTrue(allocations.isEmpty());
+        assertEquals(0,db.queryForObject("SELECT count(*) FROM room_camera_alignments",Integer.class));
+    }
     @Test void createdAlignmentExposesFrameIdStatusAndEmptyDiagnostics() throws Exception {
         var view=controller.create(job,body(),request);
         assertEquals("frame:1",view.get("frameId"));assertEquals("queued",view.get("status"));assertNull(view.get("errorCode"));

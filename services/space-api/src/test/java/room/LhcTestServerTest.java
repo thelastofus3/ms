@@ -114,7 +114,8 @@ class LhcTestServerTest {
         assertTrue(get("/rooms/room-1/cameras/cam-1/snapshot",demo).headers().firstValue("X-PTZ-State-Revision").isEmpty());
     }
 
-    @Test void oneSnapshotPerCameraPerSecond() throws Exception {
+    @Test void snapshotsOfOneCameraAreSpaced() throws Exception {
+        lhc.snapshotInterval(Duration.ofSeconds(1));
         assertEquals(200,get("/rooms/room-1/cameras/cam-1/snapshot",demo).statusCode());
         assertError(get("/rooms/room-1/cameras/cam-1/snapshot",demo),429,"RATE_LIMITED");
         assertEquals(200,get("/rooms/room-2/cameras/cam-3/snapshot",demo).statusCode());

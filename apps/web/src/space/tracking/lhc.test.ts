@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cameras, lhcError, linkedRoom, locate, parseCamera, parseCameras, parseRooms, retryDelay, rooms, savedFor, selectable, snapshot, SNAPSHOT_SPACING_MS, staleReason, TOKEN_REJECTED, LhcError } from "./lhc";
+import { cameras, config, LEGACY_RATES, lhcError, linkedRoom, locate, parseCamera, parseCameras, parseRooms, rates, retryDelay, rooms, savedFor, selectable, setRates, snapshot, staleReason, TOKEN_REJECTED, trackingIntervalMs, LhcError } from "./lhc";
+
+const SNAPSHOT_SPACING_MS = LEGACY_RATES.snapshotIntervalMs;
 
 // Shaped like contracts/lhc/openapi-v1.yaml (Camera schema).
 const camera = (overrides: Record<string, unknown> = {}) => ({
@@ -44,11 +46,20 @@ describe("LHC payloads", () => {
   it("treats PTZ telemetry that cannot prove a still camera as stale", () => {
     const ptz = (overrides: Record<string, unknown>) => parseCamera(camera({ ptz: { ...camera().ptz, ...overrides } }));
     expect(staleReason(ptz({ moving: null, source: "unknown", state_revision: null }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
-    expect(staleReason(ptz({ source: "commanded" }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
+    expect(staleReason(ptz({ source: "commanded", state_revision: null }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
     expect(staleReason(ptz({ state_revision: null }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
     expect(staleReason(ptz({}), { geometryRevision: "g1", ptzStateRevision: "p1" })).toBeNull();
     // A fixed camera has no PTZ telemetry to prove.
     expect(staleReason(parseCamera(camera({ kind: "fixed", ptz: { moving: null, source: "unknown", state_revision: null } })), { geometryRevision: "g1" })).toBeNull();
+  });
+  it("judges a commanded PTZ camera by its commanded revision only (moving is always null there)", () => {
+    const commanded = (revision: string | null) => parseCamera(camera({ ptz: { moving: null, pan: 0.13, tilt: 0, zoom: 0, units: "device_native", observed_at: "2026-12-07T20:10:25Z", state_revision: revision, source: "commanded" } }));
+    expect(staleReason(commanded("c1"), { geometryRevision: "g1", ptzStateRevision: "c1" })).toBeNull();
+    expect(staleReason(commanded("c2"), { geometryRevision: "g1", ptzStateRevision: "c1" })).toMatch(/sent to another position/);
+    expect(staleReason(commanded(null), { geometryRevision: "g1", ptzStateRevision: "c1" })).toMatch(/PTZ state unknown/);
+    expect(staleReason(parseCamera(camera({ video: { width: 1280, height: 720, fps: 13, geometry_revision: "g2" }, ptz: commanded("c1").ptz })), { geometryRevision: "g1", ptzStateRevision: "c1" })).toMatch(/geometry/);
+    // Measured cameras keep the strict rules: a measured camera without moving=false is stale.
+    expect(staleReason(parseCamera(camera({ ptz: { ...camera().ptz, moving: null } })), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
   });
   it("matches saved cameras by LHC room and camera", () => {
     const saved = { id: "s", name: "Door", sceneVersion: 1, revision: "r", imageWidth: 320, imageHeight: 240, points: [], homography: [], updatedAt: "", fitErrorMeters: 0, source: "lhc" as const, lhcRoomId: "room-1", lhcCameraId: "cam-1" };
@@ -86,6 +97,13 @@ describe("LHC errors", () => {
     expect(lhcError(502, { code: "LHC_UNAUTHORIZED" }).hidesSource).toBe(false);
     expect(lhcError(200, "not json").hidesSource).toBe(false);
   });
+  it("passes the settle countdown of a moving PTZ camera and a missing localizer on", () => {
+    const moving = lhcError(409, { code: "CAMERA_MOVING", message: "PTZ was moved recently; waiting for it to settle (9 s left).", retryable: true, retryAfterSeconds: 9 });
+    expect(moving).toMatchObject({ kind: "moving", retryable: true, retryAfterMs: 9000, message: "PTZ was moved recently; waiting for it to settle (9 s left)." });
+    expect(retryDelay(moving, 1)).toBe(9000);
+    expect(lhcError(409, { code: "LOCALIZER_UNAVAILABLE", message: "No localizer.", retryable: false })).toMatchObject({ kind: "localizer_unavailable", retryable: false, message: "No localizer." });
+    expect(lhcError(409, { code: "GEOMETRY_UNKNOWN", retryable: true }).kind).toBe("other");
+  });
   it("honours the server's Retry-After", () => {
     expect(retryDelay(lhcError(429, { code: "RATE_LIMITED", retryAfterSeconds: 4 }), 1)).toBe(4000);
     expect(retryDelay(lhcError(429, { code: "RATE_LIMITED" }, "7"), 1)).toBe(7000);
@@ -102,7 +120,43 @@ describe("LHC errors", () => {
 });
 
 describe("LHC requests through the room API", () => {
-  afterEach(() => { vi.unstubAllGlobals(); });
+  afterEach(() => { vi.unstubAllGlobals(); setRates(null); });
+  it("reads the advertised rates, and keeps the legacy pace with an older room service", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotIntervalMs: 100, trackingFps: 5, localizerEnabled: false })));
+    expect(await config()).toEqual({ snapshotIntervalMs: 100, trackingFps: 5, localizerEnabled: false });
+    expect(rates()).toEqual({ snapshotIntervalMs: 100, trackingFps: 5 });expect(trackingIntervalMs()).toBe(200);
+    vi.stubGlobal("fetch", vi.fn(async () => json({ message: "Not Found" }, 404)));
+    expect(await config()).toMatchObject({ ...LEGACY_RATES, localizerEnabled: true });
+    expect(rates()).toEqual(LEGACY_RATES);
+    vi.stubGlobal("fetch", vi.fn(async () => json({ message: "Admins only", code: "LHC_FORBIDDEN_ACCOUNT" }, 403)));
+    await expect(config()).rejects.toMatchObject({ kind: "forbidden_account" });
+  });
+  it("keeps one snapshot request per camera in flight and spaces them by the advertised interval", async () => {
+    // Reading a Response body takes real event-loop turns: only timers and the clock are fake, and time advances in small steps.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const run = async (ms: number) => { for (let t = 0; t < ms; t += 10) { await vi.advanceTimersByTimeAsync(10); await new Promise(resolve => setImmediate(resolve)); } };
+    try {
+      setRates({ snapshotIntervalMs: 100, trackingFps: 5 });
+      let inFlight = 0, most = 0; const started: number[] = [], ended: number[] = [];
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        started.push(Date.now()); most = Math.max(most, ++inFlight);
+        await new Promise(resolve => setTimeout(resolve, 30)); inFlight--; ended.push(Date.now());
+        return new Response(new Blob([new Uint8Array([255, 216])]), { headers: { "X-Frame-Id": `f${started.length}`, "X-Capture-Timestamp": new Date(Date.now() - 120).toISOString(), "X-Frame-Age-Ms": "90" } });
+      }));
+      // A slot and a thumbnail of the same camera asking at once: queued, not parallel.
+      const all = Promise.all([snapshot("room-8", "cam-8"), snapshot("room-8", "cam-8"), snapshot("room-8", "cam-8")]);
+      await run(1000);
+      const frames = await all;
+      expect(most).toBe(1);
+      expect(frames.map(frame => frame.frameId)).toEqual(["f1", "f2", "f3"]);
+      for (let i = 1; i < started.length; i++) expect(started[i] - ended[i - 1]).toBeGreaterThanOrEqual(100);
+      expect(frames[0]).toMatchObject({ ageMs: 120, proxyAgeMs: 90 });
+      // Another camera does not wait for this one.
+      const otherStart = started.length, other = snapshot("room-8", "cam-9"); await run(200);
+      expect(started.length).toBe(otherStart + 1);
+      expect((await other).frameId).toBe("f4");
+    } finally { vi.useRealTimers(); }
+  });
   it("calls the proxy paths and passes snapshot headers on", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input);
