@@ -21,11 +21,22 @@ public class TrackingController {
     private final ObjectMapper json;
     private final TransactionTemplate tx;
     private final Map<String,Navigation> navigationCache=new ConcurrentHashMap<>();
+    private final LhcClient lhc;
 
-    public TrackingController(JdbcTemplate db,ObjectStorage storage,ObjectMapper json,PlatformTransactionManager manager) {
-        this.db=db;this.storage=storage;this.json=json;this.tx=new TransactionTemplate(manager);
+    public TrackingController(JdbcTemplate db,ObjectStorage storage,ObjectMapper json,PlatformTransactionManager manager) { this(db,storage,json,manager,null); }
+    @org.springframework.beans.factory.annotation.Autowired
+    public TrackingController(JdbcTemplate db,ObjectStorage storage,ObjectMapper json,PlatformTransactionManager manager,LhcClient lhc) {
+        this.db=db;this.storage=storage;this.json=json;this.tx=new TransactionTemplate(manager);this.lhc=lhc;
     }
-    public record CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points) {}
+    /**
+     * Floor-point calibration. For an LHC camera the browser sends source "lhc", lhcCameraId and the X-Geometry-Revision (and X-PTZ-State-Revision,
+     * if any) of the snapshot it matched the points on; source absent/"browser" = a webcam. Saving again as a browser camera clears the LHC fields.
+     */
+    public record CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points,
+            String source,String lhcCameraId,String geometryRevision,String ptzStateRevision) {
+        public CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points) { this(name,sceneVersion,imageWidth,imageHeight,points,null,null,null,null); }
+    }
+    record Source(String source,String lhcCameraId,String geometryRevision,String ptzStateRevision) { static final Source BROWSER=new Source("browser",null,null,null); }
     public record StopRequest(UUID streamId) {}
     public record Position(Double x,Double y,Double z) {}
     /** avatarId: the photo capture whose avatar this person was recognised as in the browser; absent for anonymous tracks. */
@@ -81,7 +92,40 @@ public class TrackingController {
         result.put("points",decode(row.get("points")));result.put("homography",decode(row.get("homography")));
         result.put("geometry",row.get("geometry")==null ? null:decode(row.get("geometry")));
         result.put("fitErrorMeters",row.get("fit_error_meters"));result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());
+        sourceFields(row,result);
         return result;
+    }
+    /** source, lhcCameraId, geometryRevision, ptzStateRevision: the web compares them with LHC /state to notice a stale calibration. */
+    private static void sourceFields(Map<String,Object> row,Map<String,Object> result) {
+        result.put("source",row.getOrDefault("source","browser"));result.put("lhcCameraId",row.get("lhc_camera_id"));
+        result.put("geometryRevision",row.get("geometry_revision"));result.put("ptzStateRevision",row.get("ptz_state_revision"));
+    }
+    /** Checks an LHC floor-point calibration against the camera's current LHC state (outside the database transaction). */
+    private Source source(UUID job,CameraRequest body,HttpServletRequest request) {
+        if(body!=null && body.source()!=null && !Set.of("browser","lhc").contains(body.source()))throw new IllegalArgumentException("Camera source must be browser or lhc.");
+        boolean fromLhc=body!=null && ("lhc".equals(body.source()) || body.source()==null && body.lhcCameraId()!=null);
+        if(!fromLhc) {
+            if(body!=null && (body.lhcCameraId()!=null || body.geometryRevision()!=null || body.ptzStateRevision()!=null))
+                throw new IllegalArgumentException("LHC camera id and revisions are only accepted with source lhc.");
+            return Source.BROWSER;
+        }
+        if(body.geometryRevision()==null)throw new IllegalArgumentException("An LHC camera needs the X-Geometry-Revision of the snapshot its points were matched on.");
+        if(lhc==null)throw new ApiErrors.Coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED","LHC cameras are not configured on this server.",false);
+        lhc.requireConfigured();String camera=LhcClient.camera(body.lhcCameraId());
+        scene(job,owner(request),null,false);
+        String room=LhcController.linkedRoom(db,job);var state=lhc.state(room,camera);
+        String geometry=LhcAlignmentController.text(state.path("video").path("geometry_revision"));
+        if(geometry==null)throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera has no current image geometry (no frames). Retry when it is online.",true);
+        if(!geometry.equals(body.geometryRevision()))
+            throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CALIBRATION_CHANGED","The LHC camera's image geometry changed since the snapshot these points were matched on. Take a new snapshot and match again.",false);
+        String ptz=LhcAlignmentController.still(state);
+        if(ptz!=null && body.ptzStateRevision()!=null && !ptz.equals(body.ptzStateRevision()))
+            throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING","The PTZ camera moved since the snapshot these points were matched on. Take a new snapshot and match again.",true);
+        return new Source("lhc",camera,geometry,ptz);
+    }
+    private void uniqueLhc(UUID job,UUID id,Source source) {
+        if(source.lhcCameraId()!=null && !db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_camera_id=? AND id<>?",job,source.lhcCameraId(),id).isEmpty())
+            throw new ApiErrors.Coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED","This LHC camera is already saved in this room. Update that camera instead.",false);
     }
     /** Where the camera stands, worked out from the same floor matches; null when they do not describe an ordinary lens well. */
     private String geometry(TrackingHomography.Fit fit,CameraRequest body,Scene scene) {
@@ -104,24 +148,28 @@ public class TrackingController {
     }
     @PostMapping("/cameras")
     public Map<String,Object> create(@PathVariable UUID job,@RequestBody CameraRequest body,HttpServletRequest request) {
+        var source=source(job,body,request);
         return tx.execute(status -> {
             var scene=scene(job,owner(request),body==null ? null:body.sceneVersion(),true);
             var fit=calibration(body);
             if(db.queryForObject("SELECT count(*) FROM room_tracking_cameras WHERE job_id=?",Long.class,job)>=16)
                 throw new IllegalArgumentException("A room can have at most 16 tracking cameras.");
-            UUID id=UUID.randomUUID(),revision=UUID.randomUUID();
-            db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb)",
-                    id,job,body.name().trim(),body.sceneVersion(),revision,body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene));
+            UUID id=UUID.randomUUID(),revision=UUID.randomUUID();uniqueLhc(job,id,source);
+            db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?)",
+                    id,job,body.name().trim(),body.sceneVersion(),revision,body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),
+                    source.source(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision());
             return view(camera(job,id,false));
         });
     }
     @PostMapping("/cameras/{id}")
     public Map<String,Object> update(@PathVariable UUID job,@PathVariable UUID id,@RequestBody CameraRequest body,HttpServletRequest request) {
+        var source=source(job,body,request);
         return tx.execute(status -> {
             var scene=scene(job,owner(request),body==null ? null:body.sceneVersion(),true);camera(job,id,true);
-            var fit=calibration(body);
-            db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
-                    body.name().trim(),body.sceneVersion(),UUID.randomUUID(),body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),id,job);
+            var fit=calibration(body);uniqueLhc(job,id,source);
+            db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
+                    body.name().trim(),body.sceneVersion(),UUID.randomUUID(),body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),
+                    source.source(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision(),id,job);
             return view(camera(job,id,false));
         });
     }
@@ -204,7 +252,7 @@ public class TrackingController {
             long received=((Timestamp)row.get("snapshot_at")).getTime(),captured=((Number)row.get("last_captured_at")).longValue();
             long age=Math.max(0,Math.max(now-received,now-captured));if(age>FRESH_MS)continue;
             var value=new LinkedHashMap<String,Object>();value.put("cameraId",row.get("id"));value.put("name",row.get("name"));value.put("calibrationRevision",row.get("revision"));
-            value.put("streamId",row.get("active_stream"));value.put("ageMs",age);value.put("people",decode(row.get("snapshot")));cameras.add(value);
+            value.put("streamId",row.get("active_stream"));value.put("ageMs",age);value.put("people",decode(row.get("snapshot")));sourceFields(row,value);cameras.add(value);
         }
         return Map.of("sceneVersion",scene.version(),"serverTime",now,"cameras",cameras);
     }

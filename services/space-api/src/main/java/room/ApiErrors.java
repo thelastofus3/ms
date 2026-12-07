@@ -18,6 +18,20 @@ public class ApiErrors {
     ResponseEntity<?> invalid(IllegalArgumentException e) { return ResponseEntity.badRequest().body(Map.of("message",e.getMessage())); }
     @ExceptionHandler({MethodArgumentNotValidException.class,HttpMessageNotReadableException.class})
     ResponseEntity<?> invalidBody(Exception e) { return ResponseEntity.badRequest().body(Map.of("message","Invalid request fields")); }
+    /** A failure with a machine-readable code (LHC proxy, localization gates); the web keys its messages and retries on code/retryable. */
+    static class Coded extends ResponseStatusException {
+        final String code;final boolean retryable;final String lhcRequestId;final HttpHeaders headers=new HttpHeaders();
+        @Override public HttpHeaders getHeaders() { return headers; }
+        Coded retryAfter(long seconds) { headers.set(HttpHeaders.RETRY_AFTER,Long.toString(seconds));return this; }
+        Coded(HttpStatusCode status,String code,String message,boolean retryable) { this(status,code,message,retryable,null); }
+        Coded(HttpStatusCode status,String code,String message,boolean retryable,String lhcRequestId) { super(status,message);this.code=code;this.retryable=retryable;this.lhcRequestId=lhcRequestId; }
+    }
+    @ExceptionHandler(Coded.class)
+    ResponseEntity<?> coded(Coded e) {
+        var body=new java.util.LinkedHashMap<String,Object>();body.put("message",e.getReason());body.put("code",e.code);body.put("retryable",e.retryable);
+        if(e.lhcRequestId!=null)body.put("lhcRequestId",e.lhcRequestId);
+        return ResponseEntity.status(e.getStatusCode()).headers(e.getHeaders()).body(body);
+    }
     @ExceptionHandler(ResponseStatusException.class)
     ResponseEntity<?> status(ResponseStatusException e) { return ResponseEntity.status(e.getStatusCode()).headers(e.getHeaders()).body(Map.of("message",e.getReason()==null ? "Request failed":e.getReason())); }
     @ExceptionHandler(Exception.class)

@@ -60,11 +60,15 @@ final class LocalizationExport {
      */
     static Map<String,Object> result(String roomId,String cameraId,UUID job,int cameraSceneVersion,int latestSceneVersion,String geometryRevision,
             UUID calibration,JsonNode geometry,double floorY,String frameId,Instant localizedAt) {
+        return result(roomId,cameraId,job,cameraSceneVersion,latestSceneVersion,geometryRevision,null,calibration,geometry,floorY,frameId,localizedAt);
+    }
+    static Map<String,Object> result(String roomId,String cameraId,UUID job,int cameraSceneVersion,int latestSceneVersion,String geometryRevision,
+            String ptzStateRevision,UUID calibration,JsonNode geometry,double floorY,String frameId,Instant localizedAt) {
         var g=geometry==null || !geometry.isObject() ? null:geometry;boolean floorPoints=g!=null && "floor-points".equals(g.path("source").asText());
         String status=cameraSceneVersion!=latestSceneVersion ? "stale":g==null ? "unlocalized":"localized";
         var out=new LinkedHashMap<String,Object>();
         out.put("schema_version",1);out.put("room_id",roomId);out.put("camera_id",cameraId);out.put("scene_revision",job+":v"+cameraSceneVersion);
-        out.put("geometry_revision",geometryRevision);out.put("calibration_id",calibration.toString());out.put("ptz_state_revision",null);
+        out.put("geometry_revision",geometryRevision);out.put("calibration_id",calibration.toString());out.put("ptz_state_revision",ptzStateRevision);
         out.put("status",status);out.put("method",g==null ? null:method(g,floorPoints));
         out.put("coordinate_system",COORDINATES);out.put("camera_axes",CAMERA_AXES);
         double[][] t=null;

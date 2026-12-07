@@ -41,7 +41,17 @@ public class LocalizationExportController {
         if(geometry!=null && geometry.path("localizedAt").isTextual())
             try { localized=Instant.parse(geometry.path("localizedAt").asText()); } catch(java.time.format.DateTimeParseException ignored) { /* Keep the row time. */ }
         int cameraVersion=((Number)camera.get("scene_version")).intValue();
-        return LocalizationExport.result("local:"+job,"local:"+id,job,cameraVersion,scene==null ? -1:scene.version(),
-                camera.get("image_width")+"x"+camera.get("image_height"),(UUID)camera.get("revision"),geometry,scene==null ? 0:scene.navigation().floorY(),frame,localized);
+        // A camera saved from an LHC camera of the room's linked LHC room is published under the LHC ids and that camera's revisions.
+        String roomId="local:"+job,cameraId="local:"+id,geometryRevision=camera.get("image_width")+"x"+camera.get("image_height"),ptz=null;
+        if(camera.get("lhc_camera_id")!=null) {
+            var link=db.queryForList("SELECT lhc_room_id FROM room_lhc_links WHERE job_id=?",job);
+            if(!link.isEmpty()) {
+                roomId=(String)link.getFirst().get("lhc_room_id");cameraId=(String)camera.get("lhc_camera_id");
+                if(camera.get("geometry_revision")!=null)geometryRevision=(String)camera.get("geometry_revision");
+                ptz=(String)camera.get("ptz_state_revision");
+            }
+        }
+        return LocalizationExport.result(roomId,cameraId,job,cameraVersion,scene==null ? -1:scene.version(),
+                geometryRevision,ptz,(UUID)camera.get("revision"),geometry,scene==null ? 0:scene.navigation().floorY(),frame,localized);
     }
 }

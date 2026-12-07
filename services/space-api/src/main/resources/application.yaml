@@ -8,6 +8,10 @@ server:
 room:
   auth:
     trusted-proxies: ${ROOM_AUTH_TRUSTED_PROXIES:}
+  lhc:
+    base-url: ${ROOM_LHC_BASE_URL:}
+    token-file: ${ROOM_LHC_TOKEN_FILE:}
+    freshness-ms: ${ROOM_LHC_FRESHNESS_MS:2000}
 spring:
   datasource:
     url: ${ROOM_DATABASE_URL:jdbc:postgresql://localhost:15433/rooms}

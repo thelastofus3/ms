@@ -98,6 +98,9 @@ ROOM_ACCOUNT_STORAGE_GIB=20
 ROOM_ACCOUNT_PENDING_UPLOADS=3
 ROOM_ACCOUNT_ACTIVE_JOBS=2
 ROOM_UPLOAD_TTL_HOURS=24
+# LHC Digital Twin cameras (optional): API base URL and the path of the token FILE issued by the LHC admin (never the token itself here).
+# ROOM_LHC_BASE_URL=https://<lhc host>/api/digital-twin/v1
+# ROOM_LHC_TOKEN_FILE=/path/to/lhc-token
 EOF
   )
   log "Admin account: admin / $admin   (stored in $ENVFILE)"
@@ -182,6 +185,7 @@ start_api() {
     ROOM_DATABASE_URL="jdbc:postgresql://127.0.0.1:$PG_PORT/rooms" ROOM_DATABASE_USER=rooms \
     ROOM_AUTH_TRUSTED_PROXIES=127.0.0.1 \
     ROOM_S3_ENDPOINT="http://127.0.0.1:$S3_PORT" ROOM_S3_PUBLIC_ENDPOINT="$PUBLIC_URL" \
+    ROOM_LHC_BASE_URL="${ROOM_LHC_BASE_URL:-}" ROOM_LHC_TOKEN_FILE="${ROOM_LHC_TOKEN_FILE:-}" ROOM_LHC_FRESHNESS_MS="${ROOM_LHC_FRESHNESS_MS:-2000}" \
     java -Xms128m -Xmx"$API_HEAP" -XX:MaxMetaspaceSize=256m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
       -Djava.io.tmpdir="$TMPDIR" -jar "$JAR"
   wait_http room-api "http://127.0.0.1:$API_PORT/actuator/health" UP
