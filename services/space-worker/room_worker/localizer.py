@@ -26,7 +26,6 @@ from pathlib import Path
 import boto3
 import numpy as np
 import psycopg
-import pycolmap
 from botocore.config import Config
 from PIL import Image
 from psycopg.rows import dict_row
@@ -34,6 +33,17 @@ from psycopg.types.json import Jsonb
 
 from .settings import BUCKET, DATABASE, SCRATCH
 
+
+
+class _LazyPycolmap:
+    """pycolmap on first use: the LHC alignment dispatcher (localize_dispatch) imports this module for its database code only."""
+    def __getattr__(self, name):
+        import pycolmap as module
+        globals()["pycolmap"] = module
+        return getattr(module, name)
+
+
+pycolmap = _LazyPycolmap()
 LOGGER = logging.getLogger("room-camera-localizer")
 PAIR_BASE = 2147483647
 THREADS = max(1, min(2, int(os.environ.get("ROOM_LOCALIZER_THREADS", "2"))))
@@ -775,7 +785,8 @@ def claim():
         return job
 
 
-def process_alignment(storage, job, lease, engine=None):
+def prepare_alignment(storage, job):
+    """(manifest, attempt dir, frame JPEG bytes) of a claimed alignment, after checking it still targets the current room version."""
     with connect() as db:
         version = db.execute("SELECT version,ready,manifest_key FROM room_versions WHERE job_id=%s ORDER BY version DESC LIMIT 1", (job["job_id"],)).fetchone()
         original = db.execute("SELECT manifest_key FROM room_versions WHERE job_id=%s AND version=1", (job["job_id"],)).fetchone()
@@ -787,17 +798,12 @@ def process_alignment(storage, job, lease, engine=None):
     if not manifest.get("ready") or manifest.get("units") != "meters":
         raise LocalizationError("Save the room scale, floor and walking area before aligning its camera.", "MAP_UNAVAILABLE")
     attempt = attempt_directory(job["manifest_key"], job["job_id"], original_key=original["manifest_key"] if original else None)
-    image = read_private(storage, job["frame_key"], MAX_FRAME_BYTES)
-    with tempfile.TemporaryDirectory(prefix="room-camera-alignment-") as temporary:
-        temporary = Path(temporary)
-        image_path = temporary / "capture.jpg"
-        image_path.write_bytes(image)
-        live_size = (job["image_width"], job["image_height"])
-        result = engine.localize(image_path, manifest, live_size, attempt=attempt, lease=lease) if engine else \
-            register_image(attempt, image_path, manifest, live_size, temporary, lease)
-    lease.check()
+    return manifest, attempt, read_private(storage, job["frame_key"], MAX_FRAME_BYTES)
+
+
+def save_result(job, result, timings):
+    """READY with the result, guarded by the lease and the current room version (diagnostics are stored apart from the result)."""
     diagnostics = result.pop("diagnostics", None)
-    timings = lease.close()
     with connect() as db:
         updated = db.execute("""UPDATE room_camera_alignments a SET state='READY',stage='complete',result=%s,diagnostics=%s,timings=%s,
             error=NULL,error_code=NULL,lease_token=NULL,lease_until=NULL,updated_at=now()
@@ -812,6 +818,18 @@ def process_alignment(storage, job, lease, engine=None):
         # Only a changed room version proves a scene mismatch; anything else means the lease was lost or cancelled.
         raise LocalizationError("Alignment was cancelled or the room changed before the result was saved. Retry using the current room.",
                                 "CANCELLED" if current else "SCENE_MISMATCH", diagnostics)
+
+
+def process_alignment(storage, job, lease, engine=None):
+    manifest, attempt, image = prepare_alignment(storage, job)
+    with tempfile.TemporaryDirectory(prefix="room-camera-alignment-") as temporary:
+        temporary = Path(temporary)
+        image_path = temporary / "capture.jpg"
+        image_path.write_bytes(image)
+        live_size = (job["image_width"], job["image_height"])
+        result = engine.localize(image_path, manifest, live_size, attempt=attempt, lease=lease) if engine else             register_image(attempt, image_path, manifest, live_size, temporary, lease)
+    lease.check()
+    save_result(job, result, lease.close())
 
 
 def fail(job, code, message, diagnostics=None, timings=None):

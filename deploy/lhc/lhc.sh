@@ -8,6 +8,7 @@
 #   bash deploy/lhc/lhc.sh logs <postgres|minio|room-api|avatar-photos|nginx>
 #   bash deploy/lhc/lhc.sh update    git pull + build + restart
 #   bash deploy/lhc/lhc.sh gpu-setup one-time: env + model weights of the reconstruction/avatar workers (GPU batch jobs)
+#   bash deploy/lhc/lhc.sh localizer-setup  only the camera-alignment weights (ALIKED + LightGlue) into the models dir
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -26,8 +27,10 @@ MINIO_VERSION="2025.10.15.17.29.55"   # same MinIO release compose builds (RELEA
 GPU_ENV="$CONDA/envs/room-gpu"
 GPU_DIR="$DATA/gpu"
 GPU_STATE="/state/$(basename "$DATA")"
-# Not room-localizer: camera alignment needs several CPUs and GBs, this tenant has 1 CPU and 2 GB beside the web site.
-GPU_WORKERS="room-worker room-progress avatar-worker"
+# Camera alignment needs several CPUs and GBs, this tenant has 1 CPU and 2 GB beside the web site: room-localizer here is only the
+# dispatcher (room_worker/localize_dispatch.py), the matching runs in a GPU batch job (localize_job.py). GPU_LOCALIZER=no turns it off.
+GPU_WORKERS="room-worker room-progress avatar-worker room-localizer"
+LOCALIZER_WEIGHTS="aliked-n16.pth aliked_lightglue_v0-1_arxiv.pth"
 
 log() { printf '\033[1m[lhc]\033[0m %s\n' "$*"; }
 die() { printf '\033[31m[lhc] %s\033[0m\n' "$*" >&2; exit 1; }
@@ -188,7 +191,7 @@ start_api() {
     ROOM_AUTH_TRUSTED_PROXIES=127.0.0.1 \
     ROOM_S3_ENDPOINT="http://127.0.0.1:$S3_PORT" ROOM_S3_PUBLIC_ENDPOINT="$PUBLIC_URL" \
     ROOM_LHC_BASE_URL="${ROOM_LHC_BASE_URL:-}" ROOM_LHC_TOKEN_FILE="${ROOM_LHC_TOKEN_FILE:-}" ROOM_LHC_FRESHNESS_MS="${ROOM_LHC_FRESHNESS_MS:-2000}" \
-    ROOM_LHC_ACCOUNTS="${ROOM_LHC_ACCOUNTS:-}" ROOM_LHC_RATE_LIMIT="${ROOM_LHC_RATE_LIMIT:-50}" ROOM_LHC_MAX_CONCURRENT="${ROOM_LHC_MAX_CONCURRENT:-4}" \
+    ROOM_LOCALIZER_ENABLED="$(localizer_ready && echo true || echo false)"     ROOM_LHC_ACCOUNTS="${ROOM_LHC_ACCOUNTS:-}" ROOM_LHC_RATE_LIMIT="${ROOM_LHC_RATE_LIMIT:-50}" ROOM_LHC_MAX_CONCURRENT="${ROOM_LHC_MAX_CONCURRENT:-4}" \
     SERVER_TOMCAT_THREADS_MAX="${ROOM_API_THREADS:-32}" SERVER_TOMCAT_THREADS_MIN_SPARE=4 \
     java -Xms128m -Xmx"$API_HEAP" -XX:MaxMetaspaceSize=256m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
       -Djava.io.tmpdir="$TMPDIR" -jar "$JAR"
@@ -205,12 +208,25 @@ start_photos() {
 }
 
 gpu_ready() { [ "${GPU_JOBS:-yes}" = yes ] && [ -x "$GPU_ENV/bin/ns-train" ] && [ -f "$RUN/models/ready" ]; }
+localizer_ready() {  # automatic camera alignment: GPU jobs on, not turned off, its weights downloaded (localizer-setup)
+  local weight
+  gpu_ready && [ "${GPU_LOCALIZER:-yes}" = yes ] || return 1
+  for weight in $LOCALIZER_WEIGHTS; do [ -f "$RUN/models/torch/hub/checkpoints/$weight" ] || return 1; done
+}
 
 gpu_vars() {  # environment of the workers; database and storage secrets never reach the job scripts (gpu_batch.PASSED)
   GPU_VARS=(PATH="$GPU_ENV/bin:$PATH" PYTHONPATH="$REPO/services/space-worker" PYTHONUNBUFFERED=1 QT_QPA_PLATFORM=offscreen
     ROOM_DATABASE_DSN="postgresql://rooms:$ROOM_DATABASE_PASSWORD@127.0.0.1:$PG_PORT/rooms"
     ROOM_S3_ENDPOINT="http://127.0.0.1:$S3_PORT" ROOM_SCRATCH="$RUN/scratch" ROOM_MAX_SCRATCH_GIB="${ROOM_MAX_SCRATCH_GIB:-90}"
-    ROOM_S3_THREADS=2 ROOM_GPU_BATCH="$GPU_DIR" ROOM_GPU_STATE="$GPU_STATE" TORCH_HOME="$RUN/models/torch" U2NET_HOME="$RUN/models/rembg")
+    ROOM_S3_THREADS=2 ROOM_GPU_BATCH="$GPU_DIR" ROOM_GPU_STATE="$GPU_STATE" TORCH_HOME="$RUN/models/torch" U2NET_HOME="$RUN/models/rembg"
+    ROOM_LOCALIZER_WORK="$RUN/localize" ROOM_LOCALIZER_CACHE="$RUN/localizer-cache" ROOM_LOCALIZER_TORCH_HOME="$RUN/models/torch"
+    ROOM_LOCALIZER_CACHE_GIB="${ROOM_LOCALIZER_CACHE_GIB:-8}" ROOM_LOCALIZER_DEVICE="${ROOM_LOCALIZER_DEVICE:-auto}")
+}
+
+cmd_localizer_setup() {  # from SSH (network): pinned, checksummed ALIKED + LightGlue weights; the GPU jobs have no network
+  log "Downloading the camera-alignment weights into $RUN/models/torch"
+  OMP_NUM_THREADS=1 PYTHONPATH="$REPO/services/space-worker" TORCH_HOME="$RUN/models/torch"     "$GPU_ENV/bin/python" -m room_worker.localizer_models --download
+  log "Automatic camera alignment starts with: bash $SELF restart"
 }
 
 cmd_gpu_setup() {
@@ -266,6 +282,7 @@ print(log.read_text())
 raise SystemExit(result.returncode)
 EOF
   touch "$RUN/models/ready"
+  cmd_localizer_setup
   log "GPU workers are ready; they start with: bash $SELF restart"
 }
 
@@ -277,6 +294,13 @@ start_gpu_workers() {
   running room-progress || spawn room-progress env "${GPU_VARS[@]}" python "$REPO/services/space-progress/monitor.py"
   running avatar-worker || spawn avatar-worker env "${GPU_VARS[@]}" PHOTO_DATA_DIR="$RUN/photos" \
     AVATAR_TRAIN_STEPS="${AVATAR_TRAIN_STEPS:-15000}" python "$REPO/services/avatar/multiview/avatar_worker.py"
+  if localizer_ready; then
+    mkdir -p "$RUN/localize" "$RUN/localizer-cache"
+    # One BLAS thread here (numpy would start one per server core against the 128-task limit); the job gets its own counts.
+    running room-localizer || spawn room-localizer env "${GPU_VARS[@]}" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m room_worker.localize_dispatch
+  else
+    log "Automatic camera alignment off (GPU_LOCALIZER=${GPU_LOCALIZER:-yes}; weights: bash $SELF localizer-setup)"
+  fi
 }
 
 nginx_cmd() { nginx -p "$RUN/nginx" -c "$RUN/nginx/nginx.conf" -e "$RUN/logs/nginx.log" "$@"; }
@@ -358,7 +382,8 @@ case "${1:-}" in
   status)  load_env; cmd_status ;;
   update)  load_env; git -C "$REPO" pull --ff-only; cmd_build; cmd_stop; cmd_start ;;
   gpu-setup) load_env; cmd_gpu_setup ;;
+  localizer-setup) load_env; cmd_localizer_setup ;;
   logs)    [ -n "${2:-}" ] || die "Usage: bash $SELF logs <postgres|minio|room-api|avatar-photos|nginx|${GPU_WORKERS// /|}>"
            tail -n 100 -f "$RUN/logs/$2.log" ;;
-  *)       sed -n '2,10p' "$SELF"; exit 1 ;;
+  *)       sed -n '2,11p' "$SELF"; exit 1 ;;
 esac

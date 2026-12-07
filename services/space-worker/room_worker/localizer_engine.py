@@ -35,8 +35,16 @@ METHODS = ("sift_pnp", "aliked_lightglue_pnp")
 POSE_ERROR = "The camera pose could not be estimated reliably. Show a wider room view and retry."
 
 
+def device_name(torch):
+    """ROOM_LOCALIZER_DEVICE: cpu (default), cuda, or auto (the card when one is visible, as in an LHC batch job)."""
+    wanted = os.environ.get("ROOM_LOCALIZER_DEVICE", "cpu").strip().lower()
+    if wanted == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return wanted if wanted in ("cpu", "cuda") else "cpu"
+
+
 class Models:
-    """ALIKED + LightGlue on the CPU, loaded once."""
+    """ALIKED + LightGlue, loaded once (CPU unless ROOM_LOCALIZER_DEVICE selects the card)."""
     def __init__(self, threads):
         global MODEL_LOADS
         os.environ["TORCH_HOME"] = os.environ.get("ROOM_LOCALIZER_TORCH_HOME", DEFAULT_TORCH_HOME)
@@ -46,27 +54,27 @@ class Models:
         from lightglue.utils import load_image
         torch.set_num_threads(threads)
         torch.hub.set_dir(str(weights["aliked"].parent.parent))
-        self.torch, self.load_image = torch, load_image
-        self.extractor = ALIKED(max_num_keypoints=map_cache.ALIKED_KEYPOINTS).eval().cpu()
-        self.matcher = LightGlue(features="aliked", flash=False).eval().cpu()
+        self.torch, self.load_image, self.device = torch, load_image, torch.device(device_name(torch))
+        self.extractor = ALIKED(max_num_keypoints=map_cache.ALIKED_KEYPOINTS).eval().to(self.device)
+        self.matcher = LightGlue(features="aliked", flash=False).eval().to(self.device)
         MODEL_LOADS += 1
-        LOGGER.info("Camera localizer models loaded (ALIKED + LightGlue, %s CPU threads)", threads)
+        LOGGER.info("Camera localizer models loaded (ALIKED + LightGlue on %s, %s CPU threads)", self.device, threads)
 
     def features(self, path):
         with self.torch.inference_mode():
-            return self.extractor.extract(self.load_image(path), resize=map_cache.ALIKED_RESIZE)
+            return self.extractor.extract(self.load_image(path).to(self.device), resize=map_cache.ALIKED_RESIZE)
 
     def extract(self, path):
         features = self.features(path)
-        return features["keypoints"][0].numpy(), features["descriptors"][0].numpy(), features["image_size"][0].numpy()
+        return tuple(features[name][0].cpu().numpy() for name in ("keypoints", "descriptors", "image_size"))
 
     def match(self, query, keypoints, descriptors, size):
         torch = self.torch
-        reference = {"keypoints": torch.from_numpy(np.ascontiguousarray(keypoints, np.float32))[None],
-                     "descriptors": torch.from_numpy(np.ascontiguousarray(descriptors, np.float32))[None],
-                     "image_size": torch.from_numpy(np.asarray(size, np.float32))[None]}
+        reference = {"keypoints": torch.from_numpy(np.ascontiguousarray(keypoints, np.float32))[None].to(self.device),
+                     "descriptors": torch.from_numpy(np.ascontiguousarray(descriptors, np.float32))[None].to(self.device),
+                     "image_size": torch.from_numpy(np.asarray(size, np.float32))[None].to(self.device)}
         with torch.inference_mode():
-            return self.matcher({"image0": query, "image1": reference})["matches"][0].numpy()
+            return self.matcher({"image0": query, "image1": reference})["matches"][0].cpu().numpy()
 
 
 def default_threads():
@@ -381,7 +389,7 @@ class Engine:
             raise loc.LocalizationError("Learned camera matching is unavailable in this localizer.", "WORKER_ERROR")
         lease.stage("match_room")
         query = self.models.features(frame)
-        query_pixels = query["keypoints"][0].numpy()
+        query_pixels = query["keypoints"][0].cpu().numpy()
         scale = float(np.linalg.norm(np.asarray(manifest["worldFromReconstruction"], dtype=float).reshape(4, 4, order="F")[:3, 0]))
         names = self.learned_order(cache, counts, ranked)
         references = self.references(cache, scale)
