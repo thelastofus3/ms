@@ -27,6 +27,8 @@ export type CameraCalibration = {
   imageWidth: number; imageHeight: number; points: Correspondence[];
   homography: number[]; updatedAt: string; fitErrorMeters: number;
   geometry?: CameraGeometry | null;
+  /** Where the frames come from; absent on older room services (= browser). LHC cameras keep the LHC id and the revisions their pose was found with. */
+  source?: "browser" | "lhc"; lhcCameraId?: string | null; geometryRevision?: string | null; ptzStateRevision?: string | null;
 };
 export type PoseLandmark = { x: number; y: number; z?: number; visibility?: number; presence?: number };
 export type ImageDetection = { x: number; y: number; width: number; height: number; confidence: number; source?: "object" | "pose" };
@@ -81,7 +83,9 @@ export type LiveCameraState = {
   positionMessage?: string; estimatedCount?: number;
   detectionHealth?: DetectorHealth;
 };
-export type CameraCaptureControl = { stopCamera: () => void };
+export type CameraCaptureControl = { stopCamera: () => void;
+  /** Locates the camera (LHC slots: server-side from snapshots); resolves when that attempt ends. */
+  locate?: () => Promise<void> };
 export type DetectorInput =
   | { type: "init"; wasmRoot: string; modelPath: string; personModelPath: string; boxPoseModelPath?: string }
   | { type: "frame"; id: number; bitmap: ImageBitmap; timestamp: number; inferenceTimestamp: number }
