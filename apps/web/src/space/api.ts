@@ -9,7 +9,7 @@ export class RoomServiceError extends Error {
     this.name = "RoomServiceError";
   }
 }
-export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: "PATCH" | "DELETE", timeoutMs = 15000): Promise<T> {
+export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: "PATCH" | "PUT" | "DELETE", timeoutMs = 15000): Promise<T> {
   if (path.startsWith(base) && !path.startsWith(`${base}/auth/`) && path !== `${base}/session/recover`) await recoverSession();
   const requestedRevision = sessionRevision();
   let response: Response;

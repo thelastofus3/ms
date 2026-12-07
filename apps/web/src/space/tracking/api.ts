@@ -2,7 +2,8 @@ import { request } from "../api";
 import type { AlignmentDiagnostics, AlignmentErrorCode, AlignmentStatus, CameraCalibration, Correspondence, LocalizationMethod, TrackedPerson, TrackingSnapshot } from "./types";
 
 const path = (jobId: string) => `/v1/rooms/jobs/${encodeURIComponent(jobId)}/tracking`;
-export type CameraDraft = { name: string; sceneVersion: number; imageWidth: number; imageHeight: number; points: Correspondence[] };
+/** The LHC fields are sent only for LHC cameras (older room services reject unknown fields). */
+export type CameraDraft = { name: string; sceneVersion: number; imageWidth: number; imageHeight: number; points: Correspondence[]; source?: "lhc"; lhcCameraId?: string; geometryRevision?: string | null; ptzStateRevision?: string | null };
 export const cameras = (jobId: string, signal?: AbortSignal) => request<CameraCalibration[]>(`${path(jobId)}/cameras`, undefined, signal);
 export const saveCamera = (jobId: string, cameraId: string | null, draft: CameraDraft, signal?: AbortSignal) => request<CameraCalibration>(`${path(jobId)}/cameras${cameraId ? `/${encodeURIComponent(cameraId)}` : ""}`, draft, signal);
 export const deleteCamera = (jobId: string, cameraId: string) => request<{ deleted: boolean }>(`${path(jobId)}/cameras/${encodeURIComponent(cameraId)}`, undefined, undefined, "DELETE");

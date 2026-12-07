@@ -16,6 +16,8 @@ import { FaceIdentifier, MIN_FACE_PIXELS } from "./identity";
 import { gallery, headCrop, useFaceGallery, useRecognitionEnabled } from "./recognition";
 import { ALIGNMENT_STEPS as alignmentSteps, clientDeadline, errorText, failureText, overlayMarks, stageLabel as alignmentStageLabel } from "./alignmentStatus";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
+import * as lhcApi from "./lhc";
+import { LhcSnapshotSource, openBrowserSource, type TrackingInput, type VideoSource } from "./videoSource";
 import { bodyInRoom } from "../../gaussian/retarget";
 import { PeopleAvatarPicker } from "../PeopleAvatarPicker";
 import type { CameraCalibration, CameraCaptureControl, Correspondence, DetectorHealth, ImageDetection, ImagePoint, LiveCameraState, PoseLandmark, TrackedPerson } from "./types";
@@ -25,7 +27,7 @@ import "./tracking.css";
 type Dimensions = { width: number; height: number };
 type ActiveStream = { jobId: string; camera: CameraCalibration; streamId: string; sequence: number; abort: AbortController; busy: boolean; pending?: { people: TrackedPerson[]; capturedAt: number }; lastQueuedAt: number };
 type DetectionState = "idle" | "loading" | "running" | "paused" | "failed";
-type AlignmentOperation = { jobId: string; generation: number; captureGeneration: number; sceneVersion: number; cameraId: string | null; revision: string | null; width: number; height: number; stream: MediaStream; abort: AbortController; id?: string; cancelRequested?: boolean; terminal?: boolean };
+type AlignmentOperation = { jobId: string; generation: number; captureGeneration: number; sceneVersion: number; cameraId: string | null; revision: string | null; width: number; height: number; stream: MediaStream | null; abort: AbortController; id?: string; cancelRequested?: boolean; terminal?: boolean };
 const bindingKey = (jobId: string, cameraId: string) => `room-camera-source-v1:${jobId}:${cameraId}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const ignoredAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
@@ -42,9 +44,27 @@ function sourceBinding(jobId: string, cameraId: string): string | null {
   try { return localStorage.getItem(bindingKey(jobId, cameraId)); } catch { return null; }
 }
 
-export function CameraTracking({ jobId, active = true, onState, controlRef, deck, shared, source = "camera" }: { jobId: string; active?: boolean; onState?: (state: LiveCameraState | null) => void; controlRef?: MutableRefObject<CameraCaptureControl | null>;
+type LhcFrameInfo = { frameId: string | null; capturedAt: string | null; receivedAt: number; width: number; height: number; geometryRevision: string | null };
+export function CameraTracking({ jobId, active = true, onState, controlRef, deck, shared, source = "camera", input, lhcCamera }: { jobId: string; active?: boolean; onState?: (state: LiveCameraState | null) => void; controlRef?: MutableRefObject<CameraCaptureControl | null>;
   /** Switcher between the cameras running in this browser, and the place they pool their people. */
-  deck?: ReactNode; shared?: SharedPeople; source?: string }) {
+  deck?: ReactNode; shared?: SharedPeople; source?: string;
+  /** Browser camera (default) or an LHC camera; `lhcCamera` is its latest polled LHC state. */
+  input?: TrackingInput; lhcCamera?: lhcApi.LhcCamera | null }) {
+  const lhc = input?.kind === "lhc" ? input : null;
+  const locateRef = useRef<() => Promise<void>>(async () => {});
+  const videoSource = useRef<VideoSource | null>(null), lhcPaused = useRef(false);
+  const [lhcState, setLhcState] = useState<lhcApi.LhcCamera | null>(lhcCamera ?? null), [lhcFrame, setLhcFrame] = useState<LhcFrameInfo | null>(null), [lhcIssue, setLhcIssue] = useState("");
+  const [startRevision, setStartRevision] = useState<string | null>(null);
+  useEffect(() => { if (lhcCamera) setLhcState(lhcCamera); }, [lhcCamera]);
+  const lhcOnline = !lhcState || lhcState.status === "online" || lhcState.status === "degraded";
+  useEffect(() => {
+    // After an outage the full state is read again before the camera's pose is trusted.
+    if (!lhc || !lhcOnline) return;
+    const abort = new AbortController();
+    void lhcApi.cameraState(lhc.roomId, lhc.cameraId, abort.signal).then(state => { if (!abort.signal.aborted) setLhcState(state); }).catch(() => {});
+    return () => abort.abort();
+  }, [lhc?.roomId, lhc?.cameraId, lhcOnline]);
+  useEffect(() => { const current = videoSource.current; if (current instanceof LhcSnapshotSource) current.expectedGeometry = lhcState?.video.geometryRevision ?? null; }, [lhcState?.video.geometryRevision]);
   const ownPeople = useRef<SharedPeople | undefined>(undefined), pool = shared ?? (ownPeople.current ??= new SharedPeople());
   const identifier = useRef(new FaceIdentifier()), recognize = useRecognitionEnabled(), recognizeRef = useRef(recognize), faces = useFaceGallery(recognize && !!jobId);
   recognizeRef.current = recognize;
@@ -88,8 +108,10 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const alignmentPercent = measuredProgress?.percent != null && Number.isFinite(measuredProgress.percent) ? Math.max(0, Math.min(100, measuredProgress.percent)) : undefined;
   const viewerPositionMessage = alignmentBusy ? `${alignmentStep >= 0 ? `Camera alignment · Step ${alignmentStep + 1} of ${alignmentSteps.length}` : "Camera alignment"} · ${alignmentStageLabel(alignment?.stage || "Sending camera frame")} · ${duration(alignmentElapsed)} elapsed${measuredProgress?.total && measuredProgress.completed !== undefined ? ` · ${measuredProgress.completed}/${measuredProgress.total} ${measuredProgress.unit}${alignmentPercent !== undefined ? ` (${alignmentPercent.toFixed(0)}%)` : ""}` : ""}` : positionMessage;
   const [status, setStatus] = useState("Loading your saved room..."), [error, setError] = useState(""), [roomLoading, setRoomLoading] = useState(true), [collision, setCollision] = useState(false);
-  const savedCamera = saved.find(camera => camera.id === selectedId);
+  const ownCameras = saved.filter(camera => lhc ? camera.lhcCameraId === lhc.cameraId : !lhcApi.isLhcCamera(camera));
+  const savedCamera = ownCameras.find(camera => camera.id === selectedId);
   savedCameraRef.current = savedCamera;
+  const stale = lhc && savedCamera && savedCamera.sceneVersion === scene?.version ? lhcApi.staleReason(lhcState, { geometryRevision: savedCamera.geometryRevision ?? startRevision, ptzStateRevision: savedCamera.ptzStateRevision }) : null;
   const estimatedCount = people.filter(person => person.positionMethod === "estimated").length, floorCount = people.length - estimatedCount;
   const { fit, fitError } = useMemo(() => {
     if (points.length < 4) return { fit: null, fitError: "" };
@@ -97,9 +119,9 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   }, [points]);
   const dimensionsMatch = !!size && !!savedCamera && size.width === savedCamera.imageWidth && size.height === savedCamera.imageHeight;
   const dirty = !savedCamera || name.trim() !== savedCamera.name || JSON.stringify(points) !== JSON.stringify(savedCamera.points);
-  const calibrationUsable = !!savedCamera && savedCamera.sceneVersion === scene?.version && dimensionsMatch && !dirty && !invalidCalibration;
+  const calibrationUsable = !!savedCamera && savedCamera.sceneVersion === scene?.version && dimensionsMatch && !dirty && !invalidCalibration && !stale;
   const canTrack = !!scene?.navigation && cameraRunning && !frozen && !alignmentBusy && detectionState === "running" && calibrationUsable && fixedConfirmed;
-  const cameraNeedsAlignment = !savedCamera || savedCamera.sceneVersion !== scene?.version || invalidCalibration || cameraRunning && !dimensionsMatch;
+  const cameraNeedsAlignment = !savedCamera || savedCamera.sceneVersion !== scene?.version || invalidCalibration || !!stale || cameraRunning && !dimensionsMatch;
   const cameraPositionTitle = alignmentBusy ? "Locating camera in the room"
     : cameraNeedsAlignment ? "Camera not located for this live view"
     : savedCamera.geometry ? "Saved camera location in the room" : "Saved camera floor mapping";
@@ -173,6 +195,8 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const stopCamera = () => {
     stopAlignment(); ++captureGeneration.current; stopTracking(); stopPreview();
     media.current?.getTracks().forEach(track => { track.onended = null; track.stop(); }); media.current = null;
+    videoSource.current?.stop(); videoSource.current = null;
+    if (mounted.current) { setLhcFrame(null); setLhcIssue(""); }
     if (video.current) video.current.srcObject = null;
     calibrationMode.current = false; clearPending();
     if (mounted.current) { setCameraRunning(false); setCaptureBusy(false); setFrozen(null); setFixedConfirmed(false); setSize(null); }
@@ -180,7 +204,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   };
   useEffect(() => {
     if (!controlRef) return;
-    const controls = { stopCamera }; controlRef.current = controls;
+    const controls = { stopCamera, locate: () => locateRef.current() }; controlRef.current = controls;
     return () => { if (controlRef.current === controls) controlRef.current = null; };
   }, [controlRef]);
   useEffect(() => {
@@ -200,7 +224,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   useEffect(() => {
     mounted.current = true; requestAbort.current = new AbortController();
     const abort = requestAbort.current;
-    setRoomLoading(true); setError(""); setScene(null); setSaved([]); setSelectedId(null); setName("Room camera"); setDeviceId(""); changePoints([]); clearPending();
+    setRoomLoading(true); setError(""); setScene(null); setSaved([]); setSelectedId(null); setName(lhc?.name ?? "Room camera"); setDeviceId(""); changePoints([]); clearPending();
     setCameraRunning(false); setTracking(false); setStarting(false); setFrozen(null); setSize(null); setInvalidCalibration(false); setFixedConfirmed(false);
     if (!jobId) {
       setStatus("Choose a saved room to configure its cameras.");
@@ -229,18 +253,21 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
         await view.load(manifest); if (abort.signal.aborted) return;
         sceneRef.current = manifest; setScene(manifest); setRoomName(job.name); setSaved(configs);
         view.mark(calibrationFromManifest(manifest), "boundary", null, true); view.setTool("review"); view.topView();
-        const current = configs.find(camera => camera.sceneVersion === manifest.version);
+        const current = configs.find(camera => camera.sceneVersion === manifest.version && (lhc ? camera.lhcCameraId === lhc.cameraId : !lhcApi.isLhcCamera(camera)));
         if (current) { setSelectedId(current.id); setName(current.name); changePoints(current.points); setDeviceId(sourceBinding(jobId, current.id) ?? ""); }
-        setStatus("Start a fixed camera, then automatically locate it in this room. People are recognized and tracked without manual tags.");
+        setStatus(lhc ? `Start the LHC camera "${lhc.name}" to see its snapshots, then locate it in this room.` : "Start a fixed camera, then automatically locate it in this room. People are recognized and tracked without manual tags.");
       } catch (e) { if (!abort.signal.aborted && mounted.current) setError(message(e)); }
       finally { if (!abort.signal.aborted && mounted.current) setRoomLoading(false); }
     };
     void load(); void refreshDevices().catch(() => {});
     const deviceChange = () => void refreshDevices().catch(() => {});
     navigator.mediaDevices?.addEventListener("devicechange", deviceChange);
+    // Snapshot polling must not outlive the page.
+    const leave = () => { if (videoSource.current?.kind === "lhc") stopCamera(); };
+    window.addEventListener("pagehide", leave);
     return () => {
       mounted.current = false; abort.abort(); stopCamera(); unsubscribe(); pool.report(source, null); view.setTrackingCameras([]); view.dispose(); renderer.current = undefined; sceneRef.current = null;
-      navigator.mediaDevices?.removeEventListener("devicechange", deviceChange);
+      navigator.mediaDevices?.removeEventListener("devicechange", deviceChange); window.removeEventListener("pagehide", leave);
     };
   }, [jobId]);
   useEffect(() => { renderer.current?.setPaused(!active); }, [active, scene]);
@@ -258,6 +285,16 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     return () => clearInterval(timer);
   }, [cameraRunning, frozen]);
   useEffect(() => {
+    // A stale LHC pose (geometry changed, PTZ moved) must not keep placing people.
+    if (!stale) return;
+    autoPublish.current = null; stopAlignment(); stopTracking(); setFixedConfirmed(false);
+  }, [stale]);
+  useEffect(() => {
+    // An outage loses the proof that the camera stayed still: positions stop until the user confirms it again.
+    if (!lhc || lhcOnline) return;
+    autoPublish.current = null; stopTracking(); setFixedConfirmed(false);
+  }, [lhcOnline]);
+  useEffect(() => {
     const pending = autoPublish.current;
     if (!pending || !canTrack || savedCamera?.id !== pending.id || savedCamera.revision !== pending.revision) return;
     autoPublish.current = null;
@@ -266,8 +303,8 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
 
   const selectCamera = (id: string) => {
     stopCamera(); setError(""); setInvalidCalibration(false);
-    const camera = saved.find(value => value.id === id);
-    setSelectedId(camera?.id ?? null); setName(camera?.name ?? `Room camera ${saved.length + 1}`); changePoints(camera?.points ?? []);
+    const camera = ownCameras.find(value => value.id === id);
+    setSelectedId(camera?.id ?? null); setName(camera?.name ?? lhc?.name ?? `Room camera ${saved.length + 1}`); changePoints(camera?.points ?? []);
     setDeviceId(camera ? sourceBinding(jobId, camera.id) ?? "" : "");
   };
   const removeCamera = async () => {
@@ -282,31 +319,43 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     } catch (e) { if (mounted.current) setError(message(e)); }
     finally { if (mounted.current) setSaveBusy(false); }
   };
+  const openSource = async (generation: number): Promise<VideoSource> => {
+    if (!lhc) return openBrowserSource({ audio: false, video: { ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "environment" }), width: { ideal: savedCamera?.imageWidth ?? 1280 }, height: { ideal: savedCamera?.imageHeight ?? 720 } } });
+    const snapshots: LhcSnapshotSource = new LhcSnapshotSource({ fetchFrame: signal => lhcApi.snapshot(lhc.roomId, lhc.cameraId, signal),
+      paused: () => document.hidden || lhcPaused.current,
+      onFrame: frame => { if (mounted.current && videoSource.current === snapshots) { setLhcFrame(frame); setStartRevision(value => value ?? frame.geometryRevision); } },
+      onError: failure => { if (mounted.current && videoSource.current === snapshots) setLhcIssue(failure?.message ?? ""); } });
+    snapshots.expectedGeometry = lhcState?.video.geometryRevision ?? null;
+    if (generation === captureGeneration.current) videoSource.current = snapshots;
+    await snapshots.start();
+    return snapshots;
+  };
   const startCamera = async () => {
     setError("");
-    if (!navigator.mediaDevices?.getUserMedia) { setError("Camera capture requires HTTPS or localhost and a browser with camera support."); return; }
+    if (!lhc && !navigator.mediaDevices?.getUserMedia) { setError("Camera capture requires HTTPS or localhost and a browser with camera support."); return; }
     const generation = ++captureGeneration.current; setCaptureBusy(true);
-    let stream: MediaStream | undefined;
+    let stream: MediaStream | undefined, opened: VideoSource | undefined;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "environment" }), width: { ideal: savedCamera?.imageWidth ?? 1280 }, height: { ideal: savedCamera?.imageHeight ?? 720 } } });
-      if (!mounted.current || generation !== captureGeneration.current) { stream.getTracks().forEach(track => track.stop()); return; }
-      media.current = stream;
+      if (lhc) setStartRevision(null);
+      opened = await openSource(generation); stream = opened.stream;
+      if (!mounted.current || generation !== captureGeneration.current) { opened.stop(); return; }
+      media.current = stream; videoSource.current = opened;
       const element = video.current!; element.srcObject = stream;
       await element.play();
       if (!element.videoWidth || !element.videoHeight) throw Error("Camera did not provide a usable video frame. Choose another camera and retry.");
-      if (!mounted.current || generation !== captureGeneration.current) { stream.getTracks().forEach(track => track.stop()); if (media.current === stream) media.current = null; return; }
+      if (!mounted.current || generation !== captureGeneration.current) { opened.stop(); if (media.current === stream) media.current = null; return; }
       const nextSize = { width: element.videoWidth, height: element.videoHeight }; setSize(nextSize); setCameraRunning(true); setFixedConfirmed(false);
       const actualDevice = stream.getVideoTracks()[0]?.getSettings().deviceId;
-      const binding = savedCamera && sourceBinding(jobId, savedCamera.id);
+      const binding = !lhc && savedCamera && sourceBinding(jobId, savedCamera.id);
       if (savedCamera && (savedCamera.imageWidth !== nextSize.width || savedCamera.imageHeight !== nextSize.height || (binding && binding !== actualDevice))) {
         setInvalidCalibration(true); setStatus("The source or frame dimensions changed. Automatically locate this camera again.");
-      } else setStatus("Camera is live. Keep its position, zoom and crop fixed.");
+      } else setStatus(lhc ? "LHC snapshots are arriving. The camera must keep its position, zoom and crop." : "Camera is live. Keep its position, zoom and crop fixed.");
       stream.getVideoTracks().forEach(track => { track.onended = () => { if (mounted.current && media.current === stream) { stopCamera(); setError("Camera disconnected or permission was revoked. Start the camera again."); } }; });
       await refreshDevices().catch(() => {});
       if (mounted.current && generation === captureGeneration.current && media.current === stream) void startPreview();
     } catch (e) {
-      stream?.getTracks().forEach(track => track.stop());
-      if (mounted.current && generation === captureGeneration.current) { media.current = null; if (video.current) video.current.srcObject = null; setCameraRunning(false); setError(message(e)); }
+      stream?.getTracks().forEach(track => track.stop()); opened?.stop();
+      if (mounted.current && generation === captureGeneration.current) { videoSource.current?.stop(); videoSource.current = null; media.current = null; if (video.current) video.current.srcObject = null; setCameraRunning(false); if (!ignoredAbort(e)) setError(message(e)); }
     } finally { if (mounted.current && generation === captureGeneration.current) setCaptureBusy(false); }
   };
   const freezeFrame = () => {
@@ -338,9 +387,9 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     const savedCaptureGeneration = captureGeneration.current;
     savingRef.current = true; setSaveBusy(true); setError("");
     try {
-      const camera = await trackingApi.saveCamera(jobId, selectedId, { name: name.trim(), sceneVersion: scene.version, imageWidth: size.width, imageHeight: size.height, points }, requestAbort.current.signal);
+      const camera = await trackingApi.saveCamera(jobId, selectedId, { name: name.trim(), sceneVersion: scene.version, imageWidth: size.width, imageHeight: size.height, points, ...(lhc ? lhcApi.lhcCameraFields(lhc.cameraId, videoSource.current) : {}) }, requestAbort.current.signal);
       if (!mounted.current) return;
-      const actualDevice = media.current?.getVideoTracks()[0]?.getSettings().deviceId;
+      const actualDevice = lhc ? undefined : media.current?.getVideoTracks()[0]?.getSettings().deviceId;
       try { if (actualDevice) localStorage.setItem(bindingKey(jobId, camera.id), actualDevice); } catch { /* Physical camera confirmation remains required. */ }
       setSaved(current => [...current.filter(value => value.id !== camera.id), camera]); setSelectedId(camera.id); setName(camera.name); changePoints(camera.points);
       const stillCapturing = savedCaptureGeneration === captureGeneration.current && !!media.current && !!video.current;
@@ -354,6 +403,8 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   };
   const locateCamera = async () => {
     const element = video.current, stream = media.current, manifest = sceneRef.current;
+    // An LHC camera is located from snapshots the room service fetches itself; its preview need not run.
+    if (lhc) { if (!element || !manifest?.navigation || frozen || saveBusy || !name.trim()) return; return locateLhc(element, manifest); }
     if (!element || !stream || !manifest?.navigation || !cameraRunning || frozen || saveBusy || !name.trim()) return;
     const width = element.videoWidth, height = element.videoHeight;
     if (!width || !height || width > 4096 || height > 4096) { setError("A live camera frame up to 4096 pixels per side is required. Choose a lower camera resolution and try again."); return; }
@@ -366,16 +417,26 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     try { context.drawImage(element, 0, 0, canvas.width, canvas.height); imageDataUrl = canvas.toDataURL("image/jpeg", 0.88); }
     catch (e) { setError(`Could not capture the camera alignment image: ${message(e)}`); return; }
     if (!imageDataUrl.startsWith("data:image/jpeg;base64,") || imageDataUrl.length * 0.75 > 2 * 1024 * 1024) { setError("The alignment frame is too large. Choose a lower camera resolution and try again."); return; }
+    return runAlignment(manifest, width, height, stream, signal => trackingApi.locateCamera(jobId, { name: name.trim(), cameraId: savedCameraRef.current?.id ?? null, sceneVersion: manifest.version, imageWidth: width, imageHeight: height, imageDataUrl, frameId: `browser:${captureGeneration.current}:${Date.now()}` }, signal));
+  };
+  const locateLhc = async (element: HTMLVideoElement, manifest: RoomManifest) => {
+    if (!lhc) return;
+    lhcPaused.current = true;
+    // The room service takes its own snapshots of this camera; pausing ours keeps LHC's one-per-second limit.
+    try { await runAlignment(manifest, element.videoWidth, element.videoHeight, media.current, signal => lhcApi.locate(jobId, { lhcCameraId: lhc.cameraId, name: name.trim(), cameraId: savedCameraRef.current?.id ?? null }, signal)); }
+    finally { lhcPaused.current = false; }
+  };
+  const runAlignment = async (manifest: RoomManifest, width: number, height: number, stream: MediaStream | null, create: (signal: AbortSignal) => Promise<trackingApi.CameraAlignment>) => {
     stopAlignment(); stopTracking(); setError(""); setFixedConfirmed(false);
     const currentCamera = savedCameraRef.current;
     const operation: AlignmentOperation = { jobId, generation: ++alignmentGeneration.current, captureGeneration: captureGeneration.current, sceneVersion: manifest.version, cameraId: currentCamera?.id ?? null, revision: currentCamera?.revision ?? null, width, height, stream, abort: new AbortController() };
-    alignmentOperation.current = operation; setAlignmentBusy(true); setAlignment(null); setPositionMessage("Automatically locating the fixed camera in this room. Person detection continues locally.");
+    alignmentOperation.current = operation; setAlignmentBusy(true); setAlignment(null); setPositionMessage(lhc ? "Locating the LHC camera in this room from fresh snapshots." : "Automatically locating the fixed camera in this room. Person detection continues locally.");
     const current = () => mounted.current && alignmentOperation.current === operation && alignmentGeneration.current === operation.generation && captureGeneration.current === operation.captureGeneration && !operation.abort.signal.aborted && sceneRef.current?.version === operation.sceneVersion && media.current === operation.stream && video.current?.videoWidth === operation.width && video.current?.videoHeight === operation.height && (savedCameraRef.current?.id ?? null) === operation.cameraId && (savedCameraRef.current?.revision ?? null) === operation.revision;
     const requireCurrent = () => { if (!current()) throw new DOMException("Camera source or room changed", "AbortError"); };
     let applied = false;
     try {
       const sentAt = Date.now();
-      let result = await trackingApi.locateCamera(jobId, { name: name.trim(), cameraId: operation.cameraId, sceneVersion: operation.sceneVersion, imageWidth: width, imageHeight: height, imageDataUrl, frameId: `browser:${operation.captureGeneration}:${sentAt}` }, operation.abort.signal);
+      let result = await create(operation.abort.signal);
       operation.id = result.id;
       operation.terminal = ["FAILED", "CANCELLED", "APPLIED"].includes(result.state);
       requireCurrent(); setAlignment(result); setPositionMessage(`Automatically locating camera: ${alignmentStageLabel(result.stage || result.state)}.`);
@@ -391,14 +452,16 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
       requireCurrent(); setAlignment({ ...result, stage: "Saving camera pose" });
       const camera = await trackingApi.applyAlignment(jobId, result.id, operation.abort.signal);
       requireCurrent();
-      if (camera.sceneVersion !== operation.sceneVersion || camera.imageWidth !== width || camera.imageHeight !== height || !camera.geometry) throw Error("The returned camera does not match this live source. Reload the room and locate the camera again.");
+      // The room service sized an LHC camera from its own snapshots.
+      if (camera.sceneVersion !== operation.sceneVersion || !lhc && (camera.imageWidth !== width || camera.imageHeight !== height) || !camera.geometry) throw Error("The returned camera does not match this live source. Reload the room and locate the camera again.");
       applied = true;
-      const actualDevice = operation.stream.getVideoTracks()[0]?.getSettings().deviceId;
+      const actualDevice = lhc ? undefined : operation.stream?.getVideoTracks()[0]?.getSettings().deviceId;
       try { if (actualDevice) localStorage.setItem(bindingKey(jobId, camera.id), actualDevice); } catch { /* Confirmation applies only to this active capture. */ }
       setSaved(values => [...values.filter(value => value.id !== camera.id), camera]); setSelectedId(camera.id); setName(camera.name); changePoints(camera.points);
       calibrationMode.current = false; clearPending(); setFrozen(null); renderer.current?.setTool("review"); setInvalidCalibration(false); setFixedConfirmed(true);
       autoPublish.current = { id: camera.id, revision: camera.revision };
       setAlignment({ ...result, state: "APPLIED", status: "applied", stage: "Camera located", error: null });
+      if (lhc) setStartRevision(camera.geometryRevision ?? null);
       setStatus(`Camera located from ${camera.geometry.inliers} background matches (${camera.geometry.reprojectionErrorPx.toFixed(1)} px reprojection error). Live human positions start automatically; body-depth estimates are labelled separately.`);
     } catch (e) {
       if (!applied) cancelAlignment(operation);
@@ -414,6 +477,9 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
       if (alignmentOperation.current === operation) { alignmentOperation.current = null; if (mounted.current) setAlignmentBusy(false); }
     }
   };
+  locateRef.current = locateCamera;
+  const relocate = () => { if (scene?.sourceType !== "gaussian-ply") void locateCamera(); else if (cameraRunning) freezeFrame(); else void startCamera(); };
+  const lhcTime = (value: string | null) => { const time = value ? Date.parse(value) : NaN; return Number.isFinite(time) ? new Date(time).toLocaleTimeString() : "unknown"; };
   /** Looks at the face of one person per turn and labels every track with the avatar its person was recognised as. */
   const identify = (tracked: TrackedPerson[], landmarks: PoseLandmark[][], timestamp: number): TrackedPerson[] => {
     const known = identifier.current, source = video.current;
@@ -560,10 +626,18 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     <div className="room-tracking-layout">
       <section className="room-tracking-camera">
         <h2>Camera and automatic person detection</h2>
-        <div className="room-tracking-settings"><label>Camera configuration<select value={selectedId ?? ""} disabled={tracking || starting || saveBusy || alignmentBusy} onChange={event => selectCamera(event.target.value)}><option value="">New camera</option>{saved.map(camera => <option key={camera.id} value={camera.id}>{camera.name}{camera.sceneVersion !== scene?.version ? " (needs recalibration)" : ""}</option>)}</select></label>
+        <div className="room-tracking-settings"><label>Camera configuration<select value={selectedId ?? ""} disabled={tracking || starting || saveBusy || alignmentBusy} onChange={event => selectCamera(event.target.value)}><option value="">New camera</option>{ownCameras.map(camera => <option key={camera.id} value={camera.id}>{camera.name}{camera.sceneVersion !== scene?.version ? " (needs recalibration)" : ""}</option>)}</select></label>
           <label>Name<input value={name} maxLength={80} disabled={tracking || starting || saveBusy || alignmentBusy} onChange={event => setName(event.target.value)} /></label>
-          <label>Video source<select value={deviceId} disabled={captureBusy || tracking || starting || saveBusy || alignmentBusy} onChange={event => { stopCamera(); setDeviceId(event.target.value); setInvalidCalibration(true); changePoints([]); }}><option value="">Default camera</option>{devices.map((device, i) => <option key={device.deviceId || i} value={device.deviceId}>{device.label || `Camera ${i + 1}`}</option>)}{deviceId && !devices.some(device => device.deviceId === deviceId) && <option value={deviceId}>Previously selected camera</option>}</select></label></div>
-        <div className="room-tracking-actions"><button className="primary" disabled={roomLoading || !scene || captureBusy || cameraRunning} onClick={() => void startCamera()}>{captureBusy ? "Starting camera..." : "Start camera"}</button><button disabled={!cameraRunning && !captureBusy} onClick={() => { stopCamera(); setStatus("Camera stopped. Live markers expire automatically."); }}>Stop camera</button>{selectedId && <button disabled={tracking || starting || saveBusy || alignmentBusy || captureBusy} onClick={() => void removeCamera()}>Delete this camera</button>}</div>
+          {lhc ? <p className="room-lhc-camera"><span>LHC camera</span><strong>{lhc.name}</strong><small>{lhc.cameraId}{lhcState ? ` · ${lhcState.status} · ${lhcState.kind === "ptz" ? "PTZ" : "fixed"}${lhcState.video.width && lhcState.video.height ? ` · ${lhcState.video.width}×${lhcState.video.height}` : ""}` : ""}</small></p>
+          : <label>Video source<select value={deviceId} disabled={captureBusy || tracking || starting || saveBusy || alignmentBusy} onChange={event => { stopCamera(); setDeviceId(event.target.value); setInvalidCalibration(true); changePoints([]); }}><option value="">Default camera</option>{devices.map((device, i) => <option key={device.deviceId || i} value={device.deviceId}>{device.label || `Camera ${i + 1}`}</option>)}{deviceId && !devices.some(device => device.deviceId === deviceId) && <option value={deviceId}>Previously selected camera</option>}</select></label>}</div>
+        <div className="room-tracking-actions"><button className="primary" disabled={roomLoading || !scene || captureBusy || cameraRunning || !!lhc && (alignmentBusy || !lhcOnline)} onClick={() => void startCamera()}>{captureBusy ? "Starting camera..." : "Start camera"}</button><button disabled={!cameraRunning && !captureBusy} onClick={() => { stopCamera(); setStatus("Camera stopped. Live markers expire automatically."); }}>Stop camera</button>{selectedId && <button disabled={tracking || starting || saveBusy || alignmentBusy || captureBusy} onClick={() => void removeCamera()}>Delete this camera</button>}</div>
+        {lhc && <div className="room-lhc-source" data-status={lhcState?.status ?? "unknown"} role="status">
+          <p><strong>Snapshot mode (≤1 fps):</strong> good for locating the camera; smooth live avatars need the LHC video stream, which LHC does not offer yet. Person tracking from snapshots is experimental.</p>
+          {lhcFrame && <p className="room-lhc-frame">Snapshot frame {lhcFrame.frameId ?? "without id"} · captured {lhcTime(lhcFrame.capturedAt)} · {lhcFrame.width}×{lhcFrame.height}</p>}
+          {(lhcIssue || !lhcOnline) && <p className="room-notice">{lhcIssue || (lhcState?.status === "offline" ? "Camera offline, retrying." : "Camera state unknown, retrying.")}</p>}
+          {lhcState?.kind === "ptz" && lhcState.ptz.moving === null && <p className="room-help">PTZ state unknown: LHC cannot confirm that this camera is still.</p>}
+          {stale && <div className="room-lhc-stale"><p>{stale} Room positions stopped; the saved camera pose no longer matches this camera.</p><button disabled={alignmentBusy || saveBusy || !lhcOnline} onClick={relocate}>Locate again</button></div>}
+        </div>}
         <div className="room-detection-status" data-state={detectionState} data-health={detectionHealth?.status} role="status">{detectionState === "loading" ? "Loading automatic person detection..." : detectionState === "running" ? detectionHealth?.status === "stale" ? "Detection is too slow for live positions. Waiting for fresh results." : `Automatic detection on · ${detectedCount} human${detectedCount === 1 ? "" : "s"} detected` : detectionState === "paused" ? "Detection is paused while matching the camera to the room." : detectionState === "failed" ? `Person detection could not run: ${detectionError}` : "Start camera to detect people automatically."}{detectionState === "failed" && cameraRunning && !frozen && <button onClick={() => void startPreview()}>Retry detection</button>}</div>
         {detectionState === "running" && <p className="room-help">{detectionHealth?.status === "stale" ? `The last result took ${(detectionHealth.inferenceMs / 1000).toFixed(1)}s. Old detections and markers are hidden. Stop heavy tasks or use a faster device; fresh results resume automatically.` : lastDetectionAt.current ? `Last analyzed camera frame ${Math.max(0, (progressClock - lastDetectionAt.current) / 1000).toFixed(1)}s ago${detectionHealth ? ` · ${(detectionHealth.inferenceMs / 1000).toFixed(2)}s processing time` : ""}. Person detection runs continuously; it has no completion percentage.` : "Waiting for the first analyzed camera frame."}</p>}
         <div className={`room-camera-frame${frozen ? " is-calibrating" : ""}`} style={{ aspectRatio: size ? `${size.width}/${size.height}` : "16/9" }} onClick={pickImage}>
@@ -571,17 +645,17 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
           {frozen && <img src={frozen} alt="Frozen calibration frame; click a floor reference point" draggable={false} />}
           <canvas ref={overlay} className="room-camera-overlay" aria-hidden="true" />
           <canvas ref={matchCanvas} className="room-camera-overlay room-camera-match-overlay" hidden={!matchOverlay || !hasOverlay || !!frozen} aria-hidden="true" />
-          {!cameraRunning && <p className="room-camera-placeholder">Start the camera to see its image. Camera permission is requested only when you press Start.</p>}
+          {!cameraRunning && <p className="room-camera-placeholder">{lhc ? "Start the camera to see its LHC snapshots." : "Start the camera to see its image. Camera permission is requested only when you press Start."}</p>}
           {frozen && <div className="room-camera-points" aria-hidden="true">{points.map((pair, i) => <span key={i} style={{ left: `${pair.image.x * 100}%`, top: `${pair.image.y * 100}%` }}>{i + 1}</span>)}{pending && <span className="pending" style={{ left: `${pending.x * 100}%`, top: `${pending.y * 100}%` }}>{points.length + 1}</span>}</div>}
         </div>
         <p className="room-help">{size ? `${size.width} × ${size.height} · ` : ""}Live person detection runs in this browser. “Human detected” confirms recognition in the image; a calibrated camera provides room positions. Open viewer keeps this camera running.</p>
         {scene?.sourceType === "gaussian-ply" && <div className="room-camera-auto-alignment"><div className="room-camera-step-action"><div><h3>Locate this camera with four floor points</h3><p>This room was imported as a PLY file, so there are no capture photos to match the camera image against. Open manual camera calibration below, freeze a camera frame, then click the same four or more spots on the floor in the frame and in the room (rug corners, furniture feet, tile joints), spread across the floor. The camera's position is worked out from them, and people are placed in the room from then on.</p></div></div></div>}
-        {scene?.sourceType !== "gaussian-ply" && <div className="room-camera-auto-alignment"><div className="room-camera-step-action"><div><h3>Automatically locate camera</h3><p>Keep the camera fixed and show static background from this reconstructed room. Once located, human positions start automatically.</p></div><button className="primary" disabled={!cameraRunning || !!frozen || !scene || !name.trim() || alignmentBusy || saveBusy || starting} onClick={() => void locateCamera()}>{alignmentBusy ? "Locating camera..." : savedCamera?.geometry ? "Locate camera again" : "Automatically locate camera"}</button></div>
-          <p className="room-alignment-privacy">Pressing this button sends one resized camera JPEG to the local room service for alignment. That temporary frame is deleted after processing or expiry. Continuous video frames are not uploaded.</p>
+        {scene?.sourceType !== "gaussian-ply" && <div className="room-camera-auto-alignment"><div className="room-camera-step-action"><div><h3>Automatically locate camera</h3><p>Keep the camera fixed and show static background from this reconstructed room. Once located, human positions start automatically.</p></div><button className="primary" disabled={!cameraRunning && !lhc || !!frozen || !scene || !name.trim() || alignmentBusy || saveBusy || starting || !!lhc && !lhcOnline} onClick={() => void locateCamera()}>{alignmentBusy ? "Locating camera..." : savedCamera?.geometry ? "Locate camera again" : "Automatically locate camera"}</button></div>
+          <p className="room-alignment-privacy">{lhc ? "The room service takes fresh snapshots of this LHC camera itself and locates it from them; nothing is uploaded from this browser." : "Pressing this button sends one resized camera JPEG to the local room service for alignment. That temporary frame is deleted after processing or expiry. Continuous video frames are not uploaded."}</p>
           {alignmentBusy && <div className="room-alignment-progress" role="status"><progress aria-label="Current camera alignment step" max={100} value={alignmentPercent} /><div><strong>{alignment?.state === "QUEUED" ? "Waiting for the camera localizer" : alignmentStep >= 0 ? `Step ${alignmentStep + 1} of ${alignmentSteps.length} · ${alignmentStageLabel(alignment?.stage || "")}` : "Locating camera in the room"}</strong><span>{alignment ? `${duration(alignmentElapsed)} elapsed${measuredProgress?.startedAt ? ` · ${duration(stageElapsed)} in this step` : ""}` : "Sending one camera frame"}</span>{measuredProgress?.total && measuredProgress.completed !== undefined ? <span>{measuredProgress.completed.toLocaleString("en-US")} / {measuredProgress.total.toLocaleString("en-US")} {measuredProgress.unit}{alignmentPercent !== undefined ? ` · ${alignmentPercent.toFixed(0)}% of this step` : ""}</span> : <span>{measuredProgress?.activity || "Processing this step; its percentage is not available."}</span>}{alignment && alignmentElapsed > 20 && <span>Keep the camera fixed. You can stay on this page while background matching runs.</span>}</div><button onClick={() => stopAlignment(true)}>Stop alignment</button><ol className="room-alignment-steps" aria-label="Camera alignment steps">{alignmentSteps.map((step, index) => <li key={step} data-state={index < alignmentStep ? "done" : index === alignmentStep ? "current" : "waiting"}>{index < alignmentStep ? "✓ " : ""}{alignmentStageLabel(step)}</li>)}</ol></div>}
           {alignment && !alignmentBusy && <p className={alignment.state === "APPLIED" ? "room-success" : alignment.state === "FAILED" ? "room-notice" : "room-help"} role="status">{alignment.state === "APPLIED" ? "Camera located. Automatic room positioning is available." : alignment.state === "CANCELLED" ? "Camera alignment stopped. No result will start tracking." : alignment.state === "FAILED" ? <>{failureText(alignment)}{alignment.errorCode && alignment.error && <small className="room-alignment-detail">Detail: {alignment.error}</small>}</> : alignmentStageLabel(alignment.stage)}</p>}
           {alignment?.state === "FAILED" && !alignmentBusy && <p className="room-help">Leave the camera fixed, step out of its view, and retry with the room background unobstructed. Show textured furniture or wall details present in the original capture; changing screen contents and people cannot anchor the camera. After alignment, return to the view. Keep feet visible for floor-based positions; hidden feet require a usable body-depth estimate.</p>}
-          {!cameraRunning && <p className="room-help">Start the camera to locate it in the room.</p>}{frozen && <p className="room-help">Finish manual calibration or return to automatic alignment below.</p>}
+          {!cameraRunning && !lhc && <p className="room-help">Start the camera to locate it in the room.</p>}{frozen && <p className="room-help">Finish manual calibration or return to automatic alignment below.</p>}
         </div>}
         <DiagnosticsPanel alignment={alignment} camera={savedCamera} sceneVersion={scene?.version} liveSize={size} now={progressClock} overlay={matchOverlay} onOverlay={hasOverlay ? setMatchOverlay : undefined} exportUrl={savedCamera ? trackingApi.localizationUrl(jobId, savedCamera.id) : undefined} />
         <p className="room-camera-next-action" role="status">{nextAction}</p>
