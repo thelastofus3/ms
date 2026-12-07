@@ -109,8 +109,11 @@ ROOM_UPLOAD_TTL_HOURS=24
 # Browser tracking rate of LHC cameras (frames/s) and the per-camera snapshot spacing of the proxy (ms).
 # ROOM_LHC_TRACKING_FPS=5
 # ROOM_LHC_SNAPSHOT_INTERVAL_MS=100
-# false while this server has no camera localizer: automatic locate is refused and the web offers floor points.
-# ROOM_LOCALIZER_ENABLED=true
+# Automatic camera location. Unset = on when the alignment dispatcher can run here (GPU jobs on, checked weights from
+# localizer-setup), else off; false forces floor points only. The API also needs the dispatcher's heartbeat (younger than 90 s).
+# ROOM_LOCALIZER_ENABLED=
+# PTZ pan/tilt (LHC device units) that still counts as the same measured pose; LHC telemetry jitters after idle polling.
+# ROOM_LHC_PTZ_POSE_TOLERANCE=0.2
 EOF
   )
   log "Admin account: admin / $admin   (stored in $ENVFILE)"
@@ -196,9 +199,10 @@ start_api() {
     ROOM_AUTH_TRUSTED_PROXIES=127.0.0.1 \
     ROOM_S3_ENDPOINT="http://127.0.0.1:$S3_PORT" ROOM_S3_PUBLIC_ENDPOINT="$PUBLIC_URL" \
     ROOM_LHC_BASE_URL="${ROOM_LHC_BASE_URL:-}" ROOM_LHC_TOKEN_FILE="${ROOM_LHC_TOKEN_FILE:-}" ROOM_LHC_FRESHNESS_MS="${ROOM_LHC_FRESHNESS_MS:-2000}" \
-    ROOM_LHC_ACCOUNTS="${ROOM_LHC_ACCOUNTS:-}" ROOM_LHC_RATE_LIMIT="${ROOM_LHC_RATE_LIMIT:-600}" ROOM_LHC_MAX_CONCURRENT="${ROOM_LHC_MAX_CONCURRENT:-4}" \
+    ROOM_LHC_ACCOUNTS="${ROOM_LHC_ACCOUNTS:-}" ROOM_LHC_RATE_LIMIT="${ROOM_LHC_RATE_LIMIT:-600}" ROOM_LHC_MAX_CONCURRENT="${ROOM_LHC_MAX_CONCURRENT:-8}" \
     ROOM_LHC_SNAPSHOT_INTERVAL_MS="${ROOM_LHC_SNAPSHOT_INTERVAL_MS:-100}" ROOM_LHC_TRACKING_FPS="${ROOM_LHC_TRACKING_FPS:-5}" \
-    ROOM_LOCALIZER_ENABLED="$(localizer_ready && echo true || echo false)" \
+    ROOM_LHC_PTZ_POSE_TOLERANCE="${ROOM_LHC_PTZ_POSE_TOLERANCE:-0.2}" \
+    ROOM_LOCALIZER_ENABLED="${ROOM_LOCALIZER_ENABLED:-$(localizer_ready && echo true || echo false)}" ROOM_LOCALIZER_HEARTBEAT="${ROOM_LOCALIZER_HEARTBEAT:-db}" \
     SERVER_TOMCAT_THREADS_MAX="${ROOM_API_THREADS:-32}" SERVER_TOMCAT_THREADS_MIN_SPARE=4 \
     java -Xms128m -Xmx"$API_HEAP" -XX:MaxMetaspaceSize=256m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError \
       -Djava.io.tmpdir="$TMPDIR" -jar "$JAR"
@@ -215,10 +219,21 @@ start_photos() {
 }
 
 gpu_ready() { [ "${GPU_JOBS:-yes}" = yes ] && [ -x "$GPU_ENV/bin/ns-train" ] && [ -f "$RUN/models/ready" ]; }
-localizer_ready() {  # automatic camera alignment: GPU jobs on, not turned off, its weights downloaded (localizer-setup)
+localizer_ready() {  # automatic camera alignment: GPU jobs on, not turned off, its weights downloaded and intact (localizer-setup)
   local weight
   gpu_ready && [ "${GPU_LOCALIZER:-yes}" = yes ] || return 1
-  for weight in $LOCALIZER_WEIGHTS; do [ -f "$RUN/models/torch/hub/checkpoints/$weight" ] || return 1; done
+  for weight in $LOCALIZER_WEIGHTS; do [ -s "$RUN/models/torch/hub/checkpoints/$weight" ] || return 1; done
+  # Pinned sizes and SHA-256 (stdlib only, ~50 MB read): a truncated download must not switch automatic location on.
+  OMP_NUM_THREADS=1 PYTHONPATH="$REPO/services/space-worker" TORCH_HOME="$RUN/models/torch" \
+    "$GPU_ENV/bin/python" -m room_worker.localizer_models --check >/dev/null 2>&1
+}
+clean_localize() {  # alignment folders a stopped dispatcher left behind may hold camera frames (people): never keep them
+  local path
+  [ -d "$RUN/localize" ] || return 0
+  for path in "$RUN"/localize/*; do
+    if [[ "$(basename "$path")" =~ ^[0-9a-fA-F-]{36}$ ]]; then rm -rf -- "$path"; fi
+  done
+  rm -rf -- "$RUN/localize/tmp"
 }
 
 gpu_vars() {  # environment of the workers; database and storage secrets never reach the job scripts (gpu_batch.PASSED)
@@ -232,7 +247,8 @@ gpu_vars() {  # environment of the workers; database and storage secrets never r
 
 cmd_localizer_setup() {  # from SSH (network): pinned, checksummed ALIKED + LightGlue weights; the GPU jobs have no network
   log "Downloading the camera-alignment weights into $RUN/models/torch"
-  OMP_NUM_THREADS=1 PYTHONPATH="$REPO/services/space-worker" TORCH_HOME="$RUN/models/torch"     "$GPU_ENV/bin/python" -m room_worker.localizer_models --download
+  OMP_NUM_THREADS=1 PYTHONPATH="$REPO/services/space-worker" TORCH_HOME="$RUN/models/torch" \
+    "$GPU_ENV/bin/python" -m room_worker.localizer_models --download
   log "Automatic camera alignment starts with: bash $SELF restart"
 }
 
@@ -301,12 +317,13 @@ start_gpu_workers() {
   running room-progress || spawn room-progress env "${GPU_VARS[@]}" python "$REPO/services/space-progress/monitor.py"
   running avatar-worker || spawn avatar-worker env "${GPU_VARS[@]}" PHOTO_DATA_DIR="$RUN/photos" \
     AVATAR_TRAIN_STEPS="${AVATAR_TRAIN_STEPS:-15000}" python "$REPO/services/avatar/multiview/avatar_worker.py"
-  if localizer_ready; then
+  if [ "${ROOM_LOCALIZER_ENABLED:-}" != false ] && localizer_ready; then
     mkdir -p "$RUN/localize" "$RUN/localizer-cache"
+    running room-localizer || clean_localize
     # One BLAS thread here (numpy would start one per server core against the 128-task limit); the job gets its own counts.
     running room-localizer || spawn room-localizer env "${GPU_VARS[@]}" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m room_worker.localize_dispatch
   else
-    log "Automatic camera alignment off (GPU_LOCALIZER=${GPU_LOCALIZER:-yes}; weights: bash $SELF localizer-setup)"
+    log "Automatic camera alignment off (ROOM_LOCALIZER_ENABLED=${ROOM_LOCALIZER_ENABLED:-auto}, GPU_LOCALIZER=${GPU_LOCALIZER:-yes}; weights: bash $SELF localizer-setup)"
   fi
 }
 
@@ -360,6 +377,7 @@ stop_one() {
 cmd_stop() {
   local worker
   for worker in $GPU_WORKERS; do stop_one "$worker"; done
+  clean_localize
   stop_one nginx
   stop_one avatar-photos
   stop_one room-api

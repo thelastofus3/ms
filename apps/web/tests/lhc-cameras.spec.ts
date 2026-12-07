@@ -102,7 +102,8 @@ test("LHC room: link, pick an online camera, see its snapshots at the advertised
   await page.getByRole("button", { name: "Match camera again", exact: true }).click();
   await expect(page.getByRole("img", { name: /Frozen calibration frame/ })).toBeVisible();
   expect(await page.getByRole("img", { name: /Frozen calibration frame/ }).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(320);
-  await page.getByRole("button", { name: "Return to automatic alignment", exact: true }).click();
+  await expect(page.locator("details.room-manual-calibration summary")).toHaveText("Camera calibration from floor points");
+  await page.getByRole("button", { name: "Cancel matching", exact: true }).click();
 
   geometry = "g2";
   await expect(page.locator(".room-lhc-stale")).toContainText("Stale: the camera's image geometry changed", { timeout: 5000 });

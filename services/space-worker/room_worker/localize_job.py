@@ -4,7 +4,7 @@ The dispatcher outside wrote <dir>/request.json (attempt dir, manifest, live siz
 the localizer engine on the room's attempt directory with the map cache on the data disk, reports stages, timings and progress in
 <dir>/progress.json and leaves <dir>/result.json: {"result": ...} or {"error": {code, message, diagnostics}}, both with timings.
 <dir>/stop cancels it. Afterwards, while the card is still ours, it completes the room's map cache (SIFT + the ALIKED subset), so
-the next alignment of that room is warm.
+the next alignment of that room is warm; a complete cache is left alone, and <dir>/stop (another alignment is queued) ends it.
 Usage: python -m room_worker.localize_job <dir>
 """
 import json
@@ -98,8 +98,11 @@ def coded(error):
 
 
 def prewarm(engine, attempt, limit, work):
-    """Completes the room's map cache within `limit` seconds (resumable: an interrupted build keeps its finished views)."""
+    """Completes the room's map cache within `limit` seconds (resumable: an interrupted build keeps its finished views); False when
+    it was complete already."""
     from . import map_cache
+    if map_cache.status(engine.root, attempt) == "full":
+        return False
     end = time.monotonic() + limit
     def check():
         if (work / "stop").exists() or time.monotonic() >= end:
@@ -109,6 +112,7 @@ def prewarm(engine, attempt, limit, work):
         LOGGER.info("Room map cache complete")
     except Exception as error:
         LOGGER.warning("Room map cache prewarm stopped (%s)", type(error).__name__)
+    return True
 
 
 def run(work):

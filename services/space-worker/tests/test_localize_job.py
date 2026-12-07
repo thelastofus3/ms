@@ -88,6 +88,41 @@ class LocalizeJobTests(unittest.TestCase):
         self.assertEqual(error["code"], "MAP_UNAVAILABLE")
 
 
+class PrewarmTests(unittest.TestCase):
+    def test_a_complete_cache_is_not_rebuilt_and_a_stop_file_ends_the_build(self):
+        engine, work = type("E", (), {"root": "/cache", "models": None})(), Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(work, ignore_errors=True))
+        with patch.object(map_cache, "status", return_value="full"), patch.object(map_cache, "build") as build:
+            self.assertFalse(localize_job.prewarm(engine, Path("/attempt"), 120, work))
+        build.assert_not_called()
+        stops = []
+
+        def building(*_, check, **__):
+            (work / "stop").touch()
+            try:
+                check()
+            except TimeoutError:
+                stops.append(True)
+                raise
+        with patch.object(map_cache, "status", return_value="sift"), patch.object(map_cache, "build", side_effect=building):
+            self.assertTrue(localize_job.prewarm(engine, Path("/attempt"), 120, work))
+        self.assertEqual(stops, [True])
+
+
+class ModelCheckTests(unittest.TestCase):
+    def test_check_verifies_installed_weights_without_downloading(self):
+        import os, subprocess, sys
+        with tempfile.TemporaryDirectory() as home:
+            checkpoints = Path(home) / "hub" / "checkpoints"
+            checkpoints.mkdir(parents=True)
+            (checkpoints / "aliked-n16.pth").write_bytes(b"truncated")
+            done = subprocess.run([sys.executable, "-m", "room_worker.localizer_models", "--check", "--download"], cwd=Path(__file__).resolve().parents[1],
+                                  env={**os.environ, "TORCH_HOME": home}, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("missing or invalid", done.stderr)
+            self.assertEqual(sorted(path.name for path in checkpoints.iterdir()), ["aliked-n16.pth"], "nothing downloaded")
+
+
 class FileLeaseTests(unittest.TestCase):
     def test_budget_never_passes_the_expiry_and_stages_accumulate(self):
         with tempfile.TemporaryDirectory() as folder:

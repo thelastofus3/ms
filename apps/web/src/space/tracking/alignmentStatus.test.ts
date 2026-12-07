@@ -3,7 +3,9 @@ import { ERROR_CODES, STATUSES, alignmentStatus, clientDeadline, errorText, fail
 
 describe("alignment error codes", () => {
   it("gives every contract and extra code its own title and action", () => {
-    expect(ERROR_CODES).toEqual(["NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE", "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR"]);
+    expect(ERROR_CODES).toEqual(["NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE", "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR", "GPU_BUSY"]);
+    expect(alignmentStatus({ state: "FAILED", stage: "failed", errorCode: "GPU_BUSY" })).toBe("failed");
+    expect(errorText("GPU_BUSY").action).toMatch(/floor points/);
     const texts = ERROR_CODES.map(errorText);
     expect(new Set(texts.map(text => text.title)).size).toBe(ERROR_CODES.length);
     texts.forEach(text => { expect(text.title.length).toBeGreaterThan(5); expect(text.action.length).toBeGreaterThan(5); });

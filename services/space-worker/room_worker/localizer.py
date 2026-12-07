@@ -34,7 +34,6 @@ from psycopg.types.json import Jsonb
 from .settings import BUCKET, DATABASE, SCRATCH
 
 
-
 class _LazyPycolmap:
     """pycolmap on first use: the LHC alignment dispatcher (localize_dispatch) imports this module for its database code only."""
     def __getattr__(self, name):
@@ -44,6 +43,7 @@ class _LazyPycolmap:
 
 
 pycolmap = _LazyPycolmap()
+
 LOGGER = logging.getLogger("room-camera-localizer")
 PAIR_BASE = 2147483647
 THREADS = max(1, min(2, int(os.environ.get("ROOM_LOCALIZER_THREADS", "2"))))
@@ -51,7 +51,8 @@ MAX_FRAME_BYTES = 2 * 1024 * 1024
 
 
 CODES = ("NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE",
-         "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR")
+         "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR",
+         "GPU_BUSY")
 WORKER_ERROR_MESSAGE = "Automatic alignment could not complete. Show more static room background and retry; use manual floor matching if its camera map is unavailable."
 
 
@@ -827,7 +828,10 @@ def process_alignment(storage, job, lease, engine=None):
         image_path = temporary / "capture.jpg"
         image_path.write_bytes(image)
         live_size = (job["image_width"], job["image_height"])
-        result = engine.localize(image_path, manifest, live_size, attempt=attempt, lease=lease) if engine else             register_image(attempt, image_path, manifest, live_size, temporary, lease)
+        if engine:
+            result = engine.localize(image_path, manifest, live_size, attempt=attempt, lease=lease)
+        else:
+            result = register_image(attempt, image_path, manifest, live_size, temporary, lease)
     lease.check()
     save_result(job, result, lease.close())
 

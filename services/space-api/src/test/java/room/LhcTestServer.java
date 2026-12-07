@@ -53,6 +53,8 @@ final class LhcTestServer implements AutoCloseable {
         volatile long frame;
         /** Horizontal shift of the test pattern (a turned camera); {@code drift} pixels are added after every snapshot (a camera still turning). */
         volatile int view,drift;volatile Instant commandedAt;volatile Duration observedLag=Duration.ZERO;
+        /** LHC's telemetry transient: until then a measured camera reports moving=null and this revision (pan/tilt unchanged). */
+        volatile Instant transientUntil;volatile String transientRevision;
         Camera(String id,String roomId,String name,String kind,String sourceType) { this.id=id;this.roomId=roomId;this.name=name;this.kind=kind;this.sourceType=sourceType; }
     }
 
@@ -117,6 +119,17 @@ final class LhcTestServer implements AutoCloseable {
         c.ptzMoving=moving;c.ptzRevision=moving==null ? null:stateRevision;c.ptzSource=moving==null ? "unknown":"measured";
         c.pan=moving==null ? null:0.0;c.tilt=moving==null ? null:0.0;c.zoom=moving==null ? null:1.0;
         return this;
+    }
+    /** Measured, known telemetry at this pan/tilt (zoom 1): a revision may change while the pose stays (LHC's revision churn). */
+    LhcTestServer measured(String cameraId,Boolean moving,String stateRevision,double pan,double tilt) {
+        var c=camera(cameraId);
+        if(!"ptz".equals(c.kind)) throw new IllegalArgumentException(cameraId+" is not a PTZ camera");
+        c.ptzMoving=moving;c.ptzRevision=stateRevision;c.ptzSource="measured";c.pan=pan;c.tilt=tilt;c.zoom=1.0;
+        return this;
+    }
+    /** Real LHC after a minute without polling: for {@code length}, /state says moving=null with another revision, then the original again. */
+    LhcTestServer transientPtz(String cameraId,String revision,Duration length) {
+        var c=camera(cameraId);c.transientRevision=revision;c.transientUntil=Instant.now().plus(length);return this;
     }
     /** Commanded PTZ (LHC reports where the camera was sent, not where it is): moving always null, observed_at = when it was commanded. */
     LhcTestServer commanded(String cameraId,String stateRevision,double pan) {
@@ -252,9 +265,10 @@ final class LhcTestServer implements AutoCloseable {
         out.put("intrinsics",null);
         var ptz=new LinkedHashMap<String,Object>();
         boolean measured="measured".equals(c.ptzSource),known=measured || "commanded".equals(c.ptzSource);
-        ptz.put("moving",measured ? c.ptzMoving:null);ptz.put("pan",known ? c.pan:null);ptz.put("tilt",known ? c.tilt:null);ptz.put("zoom",known ? c.zoom:null);
+        boolean transientNow=measured && c.transientUntil!=null && Instant.now().isBefore(c.transientUntil);
+        ptz.put("moving",measured && !transientNow ? c.ptzMoving:null);ptz.put("pan",known ? c.pan:null);ptz.put("tilt",known ? c.tilt:null);ptz.put("zoom",known ? c.zoom:null);
         ptz.put("units","device_native");ptz.put("observed_at",measured ? UTC.format(Instant.now().minus(c.observedLag)):known ? UTC.format(c.commandedAt):null);
-        ptz.put("state_revision",known ? c.ptzRevision:null);ptz.put("source",known ? c.ptzSource:"unknown");
+        ptz.put("state_revision",transientNow ? c.transientRevision:known ? c.ptzRevision:null);ptz.put("source",known ? c.ptzSource:"unknown");
         out.put("ptz",ptz);
         return out;
     }

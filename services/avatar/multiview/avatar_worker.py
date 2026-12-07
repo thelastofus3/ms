@@ -130,7 +130,7 @@ def run_batch(arguments, work, stage_id, environment, handle, capture, stage, sa
         if stage.get("message") != message:
             stage["message"] = message; save()
     passed = {key: environment[key] for key in ("AVATAR_INPUT", "AVATAR_WORK", "AVATAR_TRAIN_STEPS") if key in environment}
-    result = gpu_batch.run(arguments, work, output, env=passed, tick=tick, waiting=waiting)
+    result = gpu_batch.run(arguments, work, output, env=passed, tick=tick, waiting=waiting, kind="avatar")
     drain(final=True)
     if result.timed_out:
         raise RuntimeError("This step reached the 8 hour limit of the shared graphics card.")

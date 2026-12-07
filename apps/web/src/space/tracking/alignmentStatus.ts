@@ -16,6 +16,7 @@ const errors: Record<AlignmentErrorCode, ErrorText> = {
   CALIBRATION_CHANGED: { title: "This camera was changed meanwhile", action: "Its saved location changed while localization ran (another tab or browser). Locate the camera again." },
   CANCELLED: { title: "Localization stopped", action: "No result was applied. Start it again when the camera is ready." },
   WORKER_ERROR: { title: "The localizer stopped unexpectedly", action: "Retry. If it repeats, the camera localizer service needs attention (check its logs)." },
+  GPU_BUSY: { title: "The server's graphics card is busy", action: "A room or avatar build (or other work) is using it. Try again later, or locate the camera with four floor points." },
 };
 export const ERROR_CODES = Object.keys(errors) as AlignmentErrorCode[];
 const unknownError: ErrorText = { title: "The camera could not be located", action: "Show more background from the reconstructed room and retry, or use manual camera calibration." };

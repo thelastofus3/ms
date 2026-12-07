@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cameras, config, LEGACY_RATES, lhcError, linkedRoom, locate, parseCamera, parseCameras, parseRooms, rates, retryDelay, rooms, savedFor, selectable, setRates, snapshot, staleReason, TOKEN_REJECTED, trackingIntervalMs, LhcError } from "./lhc";
+import { cameras, config, LEGACY_RATES, lhcError, linkedRoom, locate, parseCamera, parseCameras, parseRooms, rates, retryDelay, rooms, poseCheck, ptzPoseTolerance, samePose, savedFor, selectable, setRates, snapshot, staleReason, TOKEN_REJECTED, trackingIntervalMs, LhcError } from "./lhc";
 
 const SNAPSHOT_SPACING_MS = LEGACY_RATES.snapshotIntervalMs;
 
@@ -51,6 +51,19 @@ describe("LHC payloads", () => {
     expect(staleReason(ptz({}), { geometryRevision: "g1", ptzStateRevision: "p1" })).toBeNull();
     // A fixed camera has no PTZ telemetry to prove.
     expect(staleReason(parseCamera(camera({ kind: "fixed", ptz: { moving: null, source: "unknown", state_revision: null } })), { geometryRevision: "g1" })).toBeNull();
+  });
+  it("holds positions on moving or unknown telemetry and accepts a churned measured revision at the same pan/tilt", () => {
+    const ptz = (overrides: Record<string, unknown>) => parseCamera(camera({ ptz: { ...camera().ptz, pan: 10, tilt: 5, ...overrides } }));
+    const saved = { geometryRevision: "g1", ptzStateRevision: "p1", ptzPose: { pan: 10, tilt: 5, zoom: 1, source: "measured" } };
+    expect(poseCheck(ptz({ state_revision: "p2", pan: 10.15, tilt: 4.9 }), saved)).toEqual({ state: "ok" });
+    expect(samePose(ptz({ state_revision: "p2", pan: 10.15 }), saved, 0.1)).toBe(false);
+    expect(poseCheck(ptz({ state_revision: "p2", pan: 11 }), saved)).toMatchObject({ state: "stale", reason: expect.stringMatching(/moved/) });
+    expect(poseCheck(ptz({ state_revision: "p2", zoom: 2 }), saved).state).toBe("stale");
+    expect(poseCheck(ptz({ state_revision: "p2" }), { ...saved, ptzPose: null }).state).toBe("stale");
+    // LHC's 1-3 s transient (moving null, other revision) and a moving camera pause placement but keep the calibration.
+    expect(poseCheck(ptz({ moving: null, state_revision: "px" }), saved)).toMatchObject({ state: "hold", reason: expect.stringMatching(/PTZ state unknown/) });
+    expect(poseCheck(ptz({ moving: true, state_revision: "px" }), saved)).toMatchObject({ state: "hold", reason: expect.stringMatching(/moving/) });
+    expect(poseCheck(parseCamera(camera({ video: { width: 1, height: 1, fps: 2, geometry_revision: "g2" }, ptz: { ...camera().ptz, moving: null } })), saved).state).toBe("stale");
   });
   it("judges a commanded PTZ camera by its commanded revision only (moving is always null there)", () => {
     const commanded = (revision: string | null) => parseCamera(camera({ ptz: { moving: null, pan: 0.13, tilt: 0, zoom: 0, units: "device_native", observed_at: "2026-12-07T20:10:25Z", state_revision: revision, source: "commanded" } }));
@@ -122,8 +135,9 @@ describe("LHC errors", () => {
 describe("LHC requests through the room API", () => {
   afterEach(() => { vi.unstubAllGlobals(); setRates(null); });
   it("reads the advertised rates, and keeps the legacy pace with an older room service", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotIntervalMs: 100, trackingFps: 5, localizerEnabled: false })));
+    vi.stubGlobal("fetch", vi.fn(async () => json({ snapshotIntervalMs: 100, trackingFps: 5, localizerEnabled: false, ptzPoseTolerance: 0.3 })));
     expect(await config()).toEqual({ snapshotIntervalMs: 100, trackingFps: 5, localizerEnabled: false });
+    expect(ptzPoseTolerance()).toBe(0.3);
     expect(rates()).toEqual({ snapshotIntervalMs: 100, trackingFps: 5 });expect(trackingIntervalMs()).toBe(200);
     vi.stubGlobal("fetch", vi.fn(async () => json({ message: "Not Found" }, 404)));
     expect(await config()).toMatchObject({ ...LEGACY_RATES, localizerEnabled: true });

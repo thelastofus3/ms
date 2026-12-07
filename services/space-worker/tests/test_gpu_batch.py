@@ -74,6 +74,17 @@ class GpuBatchTest(unittest.TestCase):
         self.assertEqual(lines[-2:], [str(self.work), "here"])
         self.assertNotIn("do-not-leak", (self.root / "run").read_text())
 
+    def test_the_holder_names_itself_while_it_has_the_card(self):
+        self.lab()
+        seen = []
+        def tick():
+            if not seen:
+                seen.append(json.loads((self.root / "holder.json").read_text())["kind"])
+        result = gpu_batch.run(["sleep", "0.3"], self.work, self.work / "sleep.log", tick=tick, poll=.05, kind="avatar")
+        self.assertEqual((result.returncode, seen), (0, ["avatar"]))
+        self.assertFalse((self.root / "holder.json").exists())
+        self.assertIsNone(gpu_batch.holder())
+
     def test_waits_while_the_shared_card_is_busy(self):
         lab = self.lab(refuse=2)
         reasons = []
@@ -157,7 +168,8 @@ class RemoteReconstructionTest(unittest.TestCase):
     def test_media_once_stages_mirrored_and_a_time_limit_resumes_in_a_new_job(self):
         from room_worker import remote
         calls = []
-        def batch(args, cwd, log, env=None, tick=None, waiting=None):
+        def batch(args, cwd, log, env=None, tick=None, waiting=None, kind=None):
+            self.assertEqual(kind, "room")
             calls.append(args)
             work = Path(args[-1])
             self.assertEqual(json.loads((work / "batch-job.json").read_text())["id"], "job-1")
@@ -181,7 +193,8 @@ class RemoteReconstructionTest(unittest.TestCase):
     def test_a_failed_job_reports_its_own_error(self):
         from room_worker import remote
         from room_worker.jobs import Stopped
-        def batch(args, cwd, log, env=None, tick=None, waiting=None):
+        def batch(args, cwd, log, env=None, tick=None, waiting=None, kind=None):
+            self.assertEqual(kind, "room")
             (Path(args[-1]) / "batch-error.json").write_text(json.dumps({"type": "Stopped", "message": "stopped", "stopped": True}))
             return gpu_batch.Result(1, "exit-code")
         with mock.patch("room_worker.remote.validate_media"), mock.patch.object(gpu_batch, "run", side_effect=batch):

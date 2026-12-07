@@ -26,6 +26,7 @@ public class AlignmentController {
     private final RoomQuotaService quota;
     private final TransactionTemplate tx;
     @org.springframework.beans.factory.annotation.Value("${room.localizer.enabled:true}") boolean localizerEnabled=true;
+    @org.springframework.beans.factory.annotation.Value("${room.localizer.heartbeat:none}") String localizerHeartbeat="none";
     public record Request(String name,UUID cameraId,Integer sceneVersion,Integer imageWidth,Integer imageHeight,String imageDataUrl,String frameId) {}
     private static final java.util.regex.Pattern FRAME_ID=java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1,128}");
     private static final Map<String,String> STAGES=Map.of("load_room_map","loading_map","extract_features","extracting","match_room","matching",
@@ -73,6 +74,7 @@ public class AlignmentController {
         result.put("source",row.getOrDefault("source","browser"));result.put("lhcRoomId",row.get("lhc_room_id"));result.put("lhcCameraId",row.get("lhc_camera_id"));
         result.put("geometryRevision",row.get("geometry_revision"));result.put("ptzStateRevision",row.get("ptz_state_revision"));
         try {
+            result.put("ptzPose",row.get("ptz_pose")==null ? null:json.readTree(row.get("ptz_pose").toString()));
             JsonNode progress=row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString());
             result.put("progress",progress);result.put("deadlineAt",deadlineAt(created,progress).toString());
             result.put("timings",row.get("timings")==null ? json.createObjectNode():json.readTree(row.get("timings").toString()));
@@ -115,7 +117,8 @@ public class AlignmentController {
     }
     /**
      * Camera frames may show people: none stays stored once its alignment is over, even when nobody polls it and no localizer ever runs.
-     * Expires overdue alignments of every room, then deletes the frames of finished ones and of any alignment older than an hour.
+     * Expires overdue alignments of every room, then deletes the frames of finished ones and of any alignment older than an hour, and
+     * releases the storage quota of frames a localizer already deleted (idempotent: only allocations not released yet).
      */
     @org.springframework.scheduling.annotation.Scheduled(initialDelayString="${room.localizer.frame-cleanup-ms:300000}",fixedDelayString="${room.localizer.frame-cleanup-ms:300000}",scheduler="roomQuotaCleanupScheduler")
     public void sweepFrames() {
@@ -125,6 +128,8 @@ public class AlignmentController {
                     Timestamp.from(now.minusSeconds(600)),Timestamp.from(now)))
                 expire(job);
             for(var row:db.queryForList("SELECT * FROM room_camera_alignments WHERE frame_deleted_at IS NULL AND (state IN ('FAILED','CANCELLED','APPLIED') OR created_at<=?) ORDER BY created_at LIMIT 500",Timestamp.from(now.minusSeconds(3600))))
+                deleteFrame(row);
+            for(var row:db.queryForList("SELECT a.* FROM room_camera_alignments a JOIN room_storage_allocations s ON s.object_key=a.frame_key AND s.released_at IS NULL WHERE a.frame_deleted_at IS NOT NULL ORDER BY a.created_at LIMIT 500"))
                 deleteFrame(row);
         } catch(RuntimeException error) { LoggerFactory.getLogger(AlignmentController.class).warn("Camera alignment frame sweep will be retried"); }
     }
@@ -143,6 +148,7 @@ public class AlignmentController {
             RETURNING a.*
             """,job);
     }
+    private static String pose(Map<String,Object> row) { return row.get("ptz_pose")==null ? null:row.get("ptz_pose").toString(); }
     static byte[] jpeg(Request body) {
         if(body==null || body.name()==null || body.name().trim().isEmpty() || body.name().trim().length()>100 || body.sceneVersion()==null || body.sceneVersion()<1 ||
                 body.imageWidth()==null || body.imageHeight()==null || body.imageWidth()<32 || body.imageHeight()<32 || body.imageWidth()>4096 || body.imageHeight()>4096)
@@ -172,13 +178,18 @@ public class AlignmentController {
         } catch(java.io.IOException e) { throw new IllegalArgumentException("The JPEG snapshot is malformed or truncated."); }
         finally { reader.dispose(); }
     }
-    /** Where an alignment frame came from: null = uploaded by the browser; otherwise an LHC camera with the revisions its frames carried. */
-    record LhcFrame(String roomId,String cameraId,String geometryRevision,String ptzStateRevision) {}
+    /**
+     * Where an alignment frame came from: null = uploaded by the browser; otherwise an LHC camera with the revisions its frames carried and
+     * its measured PTZ pose ({pan, tilt, zoom, source}; null for a fixed camera).
+     */
+    record LhcFrame(String roomId,String cameraId,String geometryRevision,String ptzStateRevision,Map<String,Object> ptzPose) {
+        LhcFrame(String roomId,String cameraId,String geometryRevision,String ptzStateRevision) { this(roomId,cameraId,geometryRevision,ptzStateRevision,null); }
+    }
     @PostMapping
     public Map<String,Object> create(@PathVariable UUID job,@RequestBody Request body,HttpServletRequest request) {
         ownedJob(job,owner(request),false);
         // Without a localizer the frame would only wait (and may show people): refuse before storing anything.
-        if(!localizerEnabled)throw LhcAlignmentController.localizerUnavailable();
+        if(!LhcAlignmentController.localizerAvailable(db,localizerEnabled,localizerHeartbeat))throw LhcAlignmentController.localizerUnavailable();
         return enqueue(job,owner(request),body,jpeg(body),null);
     }
     /** Stores a validated JPEG ({@link #jpeg}) and queues its alignment for the localizer; shared by browser uploads and LHC snapshots. */
@@ -204,6 +215,7 @@ public class AlignmentController {
                 db.update("INSERT INTO room_camera_alignments(id,job_id,camera_id,camera_revision,name,scene_version,image_width,image_height,frame_key,manifest_key,frame_id,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         id,job,body.cameraId(),revision,body.name().trim(),body.sceneVersion(),body.imageWidth(),body.imageHeight(),key,scene.manifestKey(),body.frameId(),
                         lhc==null ? "browser":"lhc",lhc==null ? null:lhc.roomId(),lhc==null ? null:lhc.cameraId(),lhc==null ? null:lhc.geometryRevision(),lhc==null ? null:lhc.ptzStateRevision());
+                if(lhc!=null && lhc.ptzPose()!=null)db.update("UPDATE room_camera_alignments SET ptz_pose=?::jsonb WHERE id=?",encode(lhc.ptzPose()),id);
                 return view(alignment(job,id,false));
             });
         } catch(RuntimeException e) {
@@ -261,12 +273,12 @@ public class AlignmentController {
             var fitted=AlignmentGeometry.validate(result,width,height,scene.navigation());UUID revision=UUID.randomUUID();
             if(camera==null) {
                 camera=UUID.randomUUID();
-                db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?,?)",
+                db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision,ptz_pose) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?,?,?::jsonb)",
                         camera,job,row.get("name"),version,revision,width,height,encode(fitted.points()),encode(fitted.homography()),fitted.fitErrorMeters(),encode(fitted.geometry()),
-                        row.getOrDefault("source","browser"),lhcRoom,lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"));
-            } else db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_room_id=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
+                        row.getOrDefault("source","browser"),lhcRoom,lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"),pose(row));
+            } else db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_room_id=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,ptz_pose=?::jsonb,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
                     row.get("name"),version,revision,width,height,encode(fitted.points()),encode(fitted.homography()),fitted.fitErrorMeters(),encode(fitted.geometry()),
-                    row.getOrDefault("source","browser"),lhcRoom,lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"),camera,job);
+                    row.getOrDefault("source","browser"),lhcRoom,lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"),pose(row),camera,job);
             db.update("UPDATE room_camera_alignments SET state='APPLIED',stage='applied',applied_camera_id=?,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=? AND job_id=?",camera,id,job);
             return tracking.view(tracking.camera(job,camera,false));
         }); } catch(org.springframework.dao.DuplicateKeyException e) { throw TrackingController.duplicate(e); }

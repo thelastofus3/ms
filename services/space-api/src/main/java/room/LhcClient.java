@@ -27,8 +27,9 @@ import java.util.regex.Pattern;
  * {@code snapshot-interval-ms} from the end of the previous fetch, and the proxy serves the last frame (or the last failure) within that
  * window. Snapshots are only held in memory (the last one per camera), never written anywhere: they may show people.
  * The LHC host shares a 128-task cgroup with Postgres/MinIO/SSH, so every call is bounded: a whole-request deadline
- * (body included, size-capped), at most {@code max-concurrent} calls in flight (503 LHC_BUSY), a token bucket over all LHC calls
- * (429 RATE_LIMITED with Retry-After), 1.5 s caches of list/state answers, and bounded per-camera state.
+ * (body included, size-capped), at most {@code max-concurrent} calls in flight (503 LHC_BUSY; one of them is kept for locating and fresh
+ * /state reads, so browser polling cannot starve them), a token bucket over all LHC calls (429 RATE_LIMITED with Retry-After), 1.5 s
+ * caches of list/state answers, and bounded per-camera state. A preview whose camera is being fetched gets the last frame at once.
  * A PTZ camera with {@code ptz.source=commanded} (LHC reports where it was sent, not where it is; {@code moving} is always null) counts
  * as still only after its commanded state revision has been unchanged for {@code ptz-settle-ms} and two frames taken afterwards, at least
  * {@code ptz-verify-gap-ms} apart, show the same view ({@link #verifyCommanded}).
@@ -50,21 +51,23 @@ public class LhcClient {
     /**
      * Rates and gates: snapshot spacing per camera, the browser's tracking rate, the gap between the two locate frames, how long a commanded
      * PTZ revision must stay unchanged, the gap of its two verification frames and their largest allowed difference (median tile difference,
-     * grey levels 0-255).
+     * grey levels 0-255), and the pan/tilt (device units) that still counts as one measured pose ({@link PtzPose#same}).
      */
-    record Settings(String accounts,int rateLimit,long rateWindowMs,int maxConcurrent,long snapshotIntervalMs,int trackingFps,long locateGapMs,long settleMs,long verifyGapMs,double stillThreshold) {
-        static Settings defaults() { return new Settings("",600,10000,4,100,5,300,12000,1000,6); }
-        Settings rates(String accounts,int rateLimit,long rateWindowMs,int maxConcurrent) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold); }
-        Settings ptz(long settleMs,long verifyGapMs,double stillThreshold) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold); }
-        Settings snapshots(long snapshotIntervalMs,long locateGapMs) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold); }
+    record Settings(String accounts,int rateLimit,long rateWindowMs,int maxConcurrent,long snapshotIntervalMs,int trackingFps,long locateGapMs,long settleMs,long verifyGapMs,double stillThreshold,double poseTolerance) {
+        static Settings defaults() { return new Settings("",600,10000,8,100,5,300,12000,1000,6,0.2); }
+        Settings rates(String accounts,int rateLimit,long rateWindowMs,int maxConcurrent) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold,poseTolerance); }
+        Settings ptz(long settleMs,long verifyGapMs,double stillThreshold) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold,poseTolerance); }
+        Settings snapshots(long snapshotIntervalMs,long locateGapMs) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold,poseTolerance); }
+        Settings tolerance(double poseTolerance) { return new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold,poseTolerance); }
     }
     final Settings settings;
     final long snapshotSpacingMs,locateWaitMs;
-    private final Semaphore calls;
+    /** Calls in flight: {@code calls} for everyone, {@code reserved} (one permit) only for locating and fresh /state reads. */
+    private final Semaphore calls,reserved;
     private final int rateLimit;private final long rateWindowMs;private double tokens;private long refilledAt=System.nanoTime();
     private final Map<String,Slot> slots=lru(MAX_CAMERAS);
     private final Map<String,Cached> cache=lru(MAX_CACHED);
-    /** Commanded PTZ pose per camera: its state revision and when this server first saw it. */
+    /** Commanded PTZ pose per camera: its state revision and when this server first saw it ({@link System#nanoTime}: wall clock jumps do not settle it). */
     private record Commanded(String revision,long since) {}
     private final Map<String,Commanded> commanded=lru(MAX_CAMERAS);
     private record Cached(JsonNode node,long at) {}
@@ -83,10 +86,10 @@ public class LhcClient {
     @Autowired
     public LhcClient(@Value("${room.lhc.base-url:}") String baseUrl,@Value("${room.lhc.token-file:}") String tokenFile,@Value("${room.lhc.freshness-ms:2000}") long freshnessMs,
             @Value("${room.lhc.accounts:}") String accounts,@Value("${room.lhc.rate-limit:600}") int rateLimit,@Value("${room.lhc.rate-window-ms:10000}") long rateWindowMs,
-            @Value("${room.lhc.max-concurrent:4}") int maxConcurrent,@Value("${room.lhc.snapshot-interval-ms:100}") long snapshotIntervalMs,@Value("${room.lhc.tracking-fps:5}") int trackingFps,
+            @Value("${room.lhc.max-concurrent:8}") int maxConcurrent,@Value("${room.lhc.snapshot-interval-ms:100}") long snapshotIntervalMs,@Value("${room.lhc.tracking-fps:5}") int trackingFps,
             @Value("${room.lhc.locate-gap-ms:300}") long locateGapMs,@Value("${room.lhc.ptz-settle-ms:12000}") long settleMs,@Value("${room.lhc.ptz-verify-gap-ms:1000}") long verifyGapMs,
-            @Value("${room.lhc.ptz-still-threshold:6}") double stillThreshold) {
-        this(baseUrl,tokenFile,freshnessMs,new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold));
+            @Value("${room.lhc.ptz-still-threshold:6}") double stillThreshold,@Value("${room.lhc.ptz-pose-tolerance:0.2}") double poseTolerance) {
+        this(baseUrl,tokenFile,freshnessMs,new Settings(accounts,rateLimit,rateWindowMs,maxConcurrent,snapshotIntervalMs,trackingFps,locateGapMs,settleMs,verifyGapMs,stillThreshold,poseTolerance));
     }
     LhcClient(String baseUrl,String tokenFile,long freshnessMs,Settings settings) {
         this.base=baseUrl==null || baseUrl.isBlank() ? null:baseUri(baseUrl.trim());
@@ -96,10 +99,12 @@ public class LhcClient {
         this.accounts=accounts==null ? Set.of():Arrays.stream(accounts.split(",")).map(String::trim).filter(a -> !a.isEmpty()).collect(java.util.stream.Collectors.toUnmodifiableSet());
         // LHC allows 13 snapshots per camera per second: never closer than 80 ms. The browser tracks at 1-10 frames/s.
         this.settings=new Settings(accounts,Math.max(1,settings.rateLimit()),Math.max(1000,settings.rateWindowMs()),Math.max(1,settings.maxConcurrent()),Math.max(80,settings.snapshotIntervalMs()),
-                Math.max(1,Math.min(10,settings.trackingFps())),Math.max(0,settings.locateGapMs()),Math.max(0,settings.settleMs()),Math.max(0,settings.verifyGapMs()),settings.stillThreshold());
+                Math.max(1,Math.min(10,settings.trackingFps())),Math.max(0,settings.locateGapMs()),Math.max(0,settings.settleMs()),Math.max(0,settings.verifyGapMs()),settings.stillThreshold(),
+                Double.isFinite(settings.poseTolerance()) ? Math.max(0,settings.poseTolerance()):0.2);
         this.snapshotSpacingMs=this.settings.snapshotIntervalMs();this.locateWaitMs=DEADLINE_MS+snapshotSpacingMs+1000;
         this.rateLimit=this.settings.rateLimit();this.rateWindowMs=this.settings.rateWindowMs();this.tokens=this.rateLimit;
-        this.calls=new Semaphore(this.settings.maxConcurrent());
+        int max=this.settings.maxConcurrent();
+        this.calls=new Semaphore(max>1 ? max-1:1);this.reserved=new Semaphore(max>1 ? 1:0);
         // A small fixed pool: the default HttpClient executor grows a thread per exchange.
         var threads=Executors.newFixedThreadPool(2,r -> { var t=new Thread(r,"lhc-http");t.setDaemon(true);return t; });
         // HTTP/1.1 keep-alive: the client pools connections, so polling reuses one per in-flight call instead of reconnecting (LHC asks for that).
@@ -192,9 +197,16 @@ public class LhcClient {
                 .retryAfter(Math.max(1,(long)Math.ceil((1-tokens)*rateWindowMs/rateLimit/1000)));
         tokens-=1;
     }
-    private Reply send(String method,String path,String body,int limit) {
+    /** {@code priority}: locating and fresh /state reads, which may also take the reserved permit. */
+    private Reply send(String method,String path,String body,int limit,boolean priority) {
         requireConfigured();
-        try { if(!calls.tryAcquire(QUEUE_WAIT_MS,TimeUnit.MILLISECONDS))throw busy(); }
+        Semaphore held;
+        try {
+            if(calls.tryAcquire())held=calls;
+            else if(priority && reserved.tryAcquire())held=reserved;
+            else if(calls.tryAcquire(QUEUE_WAIT_MS,TimeUnit.MILLISECONDS))held=calls;
+            else throw busy();
+        }
         catch(InterruptedException e) { Thread.currentThread().interrupt();throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_UNAVAILABLE","The LHC request was interrupted.",true); }
         try {
             for(int attempt=0;;attempt++) {
@@ -223,7 +235,7 @@ public class LhcClient {
                 if(response.statusCode()>=300)throw failure(response.statusCode(),response.headers(),response.body());
                 return new Reply(response.statusCode(),response.headers(),response.body());
             }
-        } finally { calls.release(); }
+        } finally { held.release(); }
     }
     private ApiErrors.Coded failure(int status,HttpHeaders headers,byte[] body) {
         String code=null,requestId=null;
@@ -262,7 +274,7 @@ public class LhcClient {
     /** GET of contract JSON; {@code fresh=false} may answer from a cache of at most {@link #CACHE_MS} (browser polling of many tabs). */
     private JsonNode get(String path,boolean fresh) {
         if(!fresh) { var hit=cache.get(path);if(hit!=null && System.currentTimeMillis()-hit.at()<CACHE_MS)return hit.node(); }
-        var node=parse(send("GET",path,null,MAX_JSON).body());
+        var node=parse(send("GET",path,null,MAX_JSON,fresh).body());
         cache.put(path,new Cached(node,System.currentTimeMillis()));
         if(node.path("cameras").isArray())node.path("cameras").forEach(this::observe);
         else if(node.has("camera_id"))observe(node);
@@ -274,23 +286,45 @@ public class LhcClient {
         if(!"commanded".equals(ptz.path("source").asText()) || !camera.path("room_id").isTextual() || !camera.path("camera_id").isTextual())return;
         String revision=ptz.path("state_revision").isTextual() ? ptz.path("state_revision").asText():null;
         if(revision==null || revision.isBlank() || revision.length()>256)return;
-        long now=System.currentTimeMillis();
+        long now=System.nanoTime();
         commanded.compute(camera.path("room_id").asText()+"/"+camera.path("camera_id").asText(),(k,old) -> old!=null && old.revision().equals(revision) ? old:new Commanded(revision,now));
     }
     /** How long the commanded revision of a camera has been unchanged as far as this server knows (0 when it is new or another one). */
     long commandedForMs(String room,String camera,String revision) {
         var seen=commanded.get(room+"/"+camera);
-        return seen==null || !seen.revision().equals(revision) ? 0:Math.max(0,System.currentTimeMillis()-seen.since());
+        return seen==null || !seen.revision().equals(revision) ? 0:Math.max(0,(System.nanoTime()-seen.since())/1_000_000);
+    }
+    /** Wall-clock time (epoch ms) from which frames of a commanded camera show its settled pose; Long.MAX_VALUE while unknown. */
+    long settledAtMs(String room,String camera,String revision) {
+        var seen=commanded.get(room+"/"+camera);
+        if(seen==null || !seen.revision().equals(revision))return Long.MAX_VALUE;
+        return System.currentTimeMillis()-(System.nanoTime()-seen.since())/1_000_000+settings.settleMs();
+    }
+    /** How long a measured PTZ camera's unknown/transient telemetry (moving=null, another revision for 1-3 s) is read again. */
+    static final long TRANSIENT_MS=3000;
+    /**
+     * Fresh /state; while a measured PTZ camera reports neither still nor moving (LHC's 1-3 s telemetry transient after idle polling), it is
+     * read again every 0.5 s for up to {@link #TRANSIENT_MS}. Returns the last answer, settled or not.
+     */
+    JsonNode settledState(String room,String camera) {
+        var state=state(room,camera);
+        long end=System.nanoTime()+TRANSIENT_MS*1_000_000;
+        for(var pose=PtzPose.of(state);pose!=null && !pose.settled() && !Boolean.TRUE.equals(pose.moving()) && System.nanoTime()<end;pose=PtzPose.of(state)) {
+            pause(500);state=state(room,camera);
+        }
+        return state;
     }
     static ApiErrors.Coded settling(long leftMs,String why) {
         long seconds=Math.max(1,(leftMs+999)/1000);
         return new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING",why+"; waiting for it to settle ("+seconds+" s left).",true).retryAfter(seconds);
     }
+    /** Both verification frames and the /state read after them (callers reuse it instead of asking LHC again). */
+    record Verified(List<Snapshot> frames,JsonNode state) {}
     /**
      * Proves a commanded PTZ camera still: its commanded revision unchanged for ptz-settle-ms, then two new frames ptz-verify-gap-ms apart
-     * that are nearly identical ({@link #difference}), then the same revision again. Returns both frames. An image still changing restarts the wait.
+     * that are nearly identical ({@link #difference}), then the same revision again. An image still changing restarts the wait.
      */
-    List<Snapshot> verifyCommanded(String room,String camera,String revision) {
+    Verified verifyCommanded(String room,String camera,String revision) {
         String key=room(room)+"/"+camera(camera);
         long left=settings.settleMs()-commandedForMs(room,camera,revision);
         if(left>0)throw settling(left,"PTZ was moved recently");
@@ -298,11 +332,12 @@ public class LhcClient {
         pause(first.receivedAt()+settings.verifyGapMs()-System.currentTimeMillis());
         var second=snapshot(room,camera,true);
         if(difference(first.jpeg(),second.jpeg())>settings.stillThreshold()) {
-            commanded.put(key,new Commanded(revision,System.currentTimeMillis()));
+            commanded.put(key,new Commanded(revision,System.nanoTime()));
             throw settling(settings.settleMs(),"The PTZ camera's image is still changing");
         }
-        if(!revision.equals(revision(state(room,camera).path("ptz").path("state_revision"))))throw settling(settings.settleMs(),"PTZ was moved recently");
-        return List.of(first,second);
+        var after=state(room,camera);
+        if(!revision.equals(revision(after.path("ptz").path("state_revision"))))throw settling(settings.settleMs(),"PTZ was moved recently");
+        return new Verified(List.of(first,second),after);
     }
     static void pause(long ms) {
         if(ms<=0)return;
@@ -310,14 +345,19 @@ public class LhcClient {
         catch(InterruptedException e) { Thread.currentThread().interrupt();throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_UNAVAILABLE","The LHC request was interrupted.",true); }
     }
     /**
-     * How different two frames of one camera are: both scaled to 64x36 grey, split into 48 tiles of 8x6 pixels, the median of the tiles'
-     * mean absolute differences (grey levels 0-255). The median ignores the few tiles where people move; a turned or zoomed camera changes most.
+     * How different two frames of one camera are: both scaled to 64x36 grey, the median signed difference of all pixels taken off (an exposure
+     * or gain step brightens the whole image, not one place), split into 48 tiles of 8x6 pixels, the median of the tiles' mean absolute
+     * differences (grey levels 0-255). The median ignores tiles where people move (up to about half of them); a turned or zoomed camera
+     * changes most.
      */
     static double difference(byte[] a,byte[] b) {
-        int[] x=grey(a),y=grey(b);double[] tiles=new double[48];
+        int[] x=grey(a),y=grey(b);int[] signed=new int[x.length];
+        for(int i=0;i<x.length;i++)signed[i]=x[i]-y[i];
+        int[] sorted=signed.clone();Arrays.sort(sorted);double offset=(sorted[sorted.length/2-1]+sorted[sorted.length/2])/2.0;
+        double[] tiles=new double[48];
         for(int t=0;t<48;t++) {
-            int tx=t%8*8,ty=t/8*6;long sum=0;
-            for(int dy=0;dy<6;dy++)for(int dx=0;dx<8;dx++) { int i=(ty+dy)*64+tx+dx;sum+=Math.abs(x[i]-y[i]); }
+            int tx=t%8*8,ty=t/8*6;double sum=0;
+            for(int dy=0;dy<6;dy++)for(int dx=0;dx<8;dx++)sum+=Math.abs(signed[(ty+dy)*64+tx+dx]-offset);
             tiles[t]=sum/48.0;
         }
         Arrays.sort(tiles);return (tiles[23]+tiles[24])/2;
@@ -337,21 +377,26 @@ public class LhcClient {
     JsonNode state(String room,String camera) { return state(room,camera,true); }
     JsonNode state(String room,String camera,boolean fresh) { return get("/rooms/"+room(room)+"/cameras/"+camera(camera)+"/state",fresh); }
     JsonNode createStream(String room,String camera) {
-        return parse(send("POST","/rooms/"+room(room)+"/cameras/"+camera(camera)+"/stream-session","{\"preferred_transport\":\"webrtc\"}",MAX_JSON).body());
+        return parse(send("POST","/rooms/"+room(room)+"/cameras/"+camera(camera)+"/stream-session","{\"preferred_transport\":\"webrtc\"}",MAX_JSON,false).body());
     }
     void closeStream(String room,String camera,String session) {
         if(session==null || !session.matches("[A-Za-z0-9_-]{1,128}"))throw new ApiErrors.Coded(HttpStatus.BAD_REQUEST,"INVALID_LHC_ID","Invalid stream session id.",false);
-        send("DELETE","/rooms/"+room(room)+"/cameras/"+camera(camera)+"/stream-session/"+session,null,MAX_JSON);
+        send("DELETE","/rooms/"+room(room)+"/cameras/"+camera(camera)+"/stream-session/"+session,null,MAX_JSON,false);
     }
     /**
      * Latest frame of a camera. {@code newFrame=false} (browser preview) may return the frame (or the failure) of the spacing window, and the
-     * last frame when another request for this camera is under way; {@code newFrame=true} (localization) waits until LHC can deliver a new one.
+     * last frame at once when another request for this camera is under way; {@code newFrame=true} (localization) waits until LHC can deliver
+     * a new one.
      */
     Snapshot snapshot(String room,String camera,boolean newFrame) {
         String key=room(room)+"/"+camera(camera);requireConfigured();
         Slot slot=slots.computeIfAbsent(key,k -> new Slot());
-        boolean locked;
-        try { locked=slot.lock.tryLock(newFrame ? locateWaitMs:PREVIEW_WAIT_MS,TimeUnit.MILLISECONDS); }
+        boolean locked=!newFrame && slot.lock.tryLock();
+        if(!newFrame && !locked) {
+            var cached=slot.last;
+            if(cached!=null && System.currentTimeMillis()-cached.receivedAt()<5000)return cached;
+        }
+        try { if(!locked)locked=slot.lock.tryLock(newFrame ? locateWaitMs:PREVIEW_WAIT_MS,TimeUnit.MILLISECONDS); }
         catch(InterruptedException e) { Thread.currentThread().interrupt();throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_UNAVAILABLE","The LHC request was interrupted.",true); }
         if(!locked) {
             var cached=slot.last;
@@ -367,7 +412,7 @@ public class LhcClient {
             }
             slot.failure=null;Reply reply;
             // Spaced from the end of the previous call: LHC counts from when it received that request, which is no later.
-            try { reply=send("GET","/rooms/"+key.replace("/","/cameras/")+"/snapshot",null,MAX_JPEG); }
+            try { reply=send("GET","/rooms/"+key.replace("/","/cameras/")+"/snapshot",null,MAX_JPEG,newFrame); }
             catch(ApiErrors.Coded e) { slot.last=null;slot.failure=e;throw e; }
             finally { slot.lastAt=System.currentTimeMillis(); }
             var body=reply.body();

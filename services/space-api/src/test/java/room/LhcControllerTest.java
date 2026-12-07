@@ -131,7 +131,7 @@ class LhcControllerTest {
         long gap=java.time.Instant.parse((String)frames.get(1).get("capturedAt")).toEpochMilli()-java.time.Instant.parse((String)frames.get(0).get("capturedAt")).toEpochMilli();
         assertTrue(gap>=280 && gap<1000,"gap "+gap);
         // Telemetry observed before the newest frame does not prove the camera was still when it was taken.
-        server.observedLag("cam-1",Duration.ofSeconds(3));
+        server.observedLag("cam-1",Duration.ofSeconds(5));   // longer than the 3 s the telemetry is read again for
         var lag=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)));
         assertTrue(lag.getReason().contains("telemetry"),lag.getReason());
         verify(alignments,times(2)).enqueue(any(),any(),any(),any(),any());
@@ -157,7 +157,67 @@ class LhcControllerTest {
         assertEquals(false,proxy.trackingConfig().get("localizerEnabled"));
         var config=proxy.config(request(owner));
         assertEquals(100L,config.get("snapshotIntervalMs"));assertEquals(5,config.get("trackingFps"));assertEquals(false,config.get("localizerEnabled"));
+        assertEquals(0.2,config.get("ptzPoseTolerance"));
         coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> proxy.config(user(owner,"owner",Role.RECONSTRUCTOR)));
+    }
+    @Test void withAHeartbeatSourceTheLocalizerCountsOnlyWhileItsHeartbeatIsFresh() {
+        link("room-2");proxy.localizerHeartbeat="db";locator.localizerHeartbeat="db";
+        assertEquals(false,proxy.trackingConfig().get("localizerEnabled"),"no heartbeat table yet (V15 not applied): off");
+        db.execute("CREATE TABLE room_service_heartbeats(name text PRIMARY KEY,beat_at timestamp with time zone NOT NULL)");
+        assertEquals(false,proxy.trackingConfig().get("localizerEnabled"),"no heartbeat: the dispatcher is not running");
+        coded(HttpStatus.CONFLICT,"LOCALIZER_UNAVAILABLE",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner)));
+        db.update("INSERT INTO room_service_heartbeats(name,beat_at) VALUES('room_localizer',now())");
+        assertEquals(true,proxy.trackingConfig().get("localizerEnabled"));assertEquals(true,proxy.config(request(owner)).get("localizerEnabled"));
+        locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner));
+        db.update("UPDATE room_service_heartbeats SET beat_at=now()-INTERVAL '120' SECOND");
+        assertEquals(false,proxy.trackingConfig().get("localizerEnabled"),"a heartbeat older than 90 s: the dispatcher died");
+        proxy.localizerHeartbeat="none";
+        assertEquals(true,proxy.trackingConfig().get("localizerEnabled"),"without a heartbeat source the configuration decides");
+    }
+    @Test void aMeasuredPtzIsLocatedThroughLhcsShortTelemetryTransient() {
+        link("room-1");server.transientPtz("cam-1","mock-transient",Duration.ofMillis(1200));
+        var out=locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner));
+        var lhc=ArgumentCaptor.forClass(AlignmentController.LhcFrame.class);
+        verify(alignments).enqueue(any(),any(),any(),any(),lhc.capture());
+        assertEquals("mock-p0-0",lhc.getValue().ptzStateRevision());
+        assertEquals(Map.of("pan",0.0,"tilt",0.0,"zoom",1.0,"source","measured"),lhc.getValue().ptzPose());
+        @SuppressWarnings("unchecked") var info=(Map<String,Object>)out.get("lhc");assertEquals(lhc.getValue().ptzPose(),info.get("ptzPose"));
+        // Telemetry that stays unknown longer than the transient is CAMERA_MOVING, as before.
+        server.transientPtz("cam-1","mock-transient",Duration.ofSeconds(6));
+        var unknown=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)));
+        assertTrue(unknown.getReason().startsWith("PTZ state unknown"),unknown.getReason());
+    }
+    @Test void aChurnedRevisionAtTheSamePanTiltIsTheSamePoseButAMoveIsNot() throws Exception {
+        link("room-1");server.measured("cam-1",false,"r1",10.0,5.0);
+        var churn=new Thread(() -> { try { Thread.sleep(150); } catch(InterruptedException ignored) {} server.measured("cam-1",false,"r2",10.1,5.05); });
+        churn.start();
+        locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner));
+        churn.join();
+        server.measured("cam-1",false,"r3",10.0,5.0);
+        var move=new Thread(() -> { try { Thread.sleep(150); } catch(InterruptedException ignored) {} server.measured("cam-1",false,"r4",11.0,5.0); });
+        move.start();
+        var moved=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> locator.locate(job,new LhcAlignmentController.Request("cam-1","PTZ",null,null),request(owner)));
+        move.join();assertTrue(moved.getReason().contains("moved while it was being located"),moved.getReason());
+        verify(alignments,times(1)).enqueue(any(),any(),any(),any(),any());
+    }
+    LocalizationExportController export() { return new LocalizationExportController(db,new ObjectMapper(),tracking,new LhcClient(server.baseUrl(),dir.resolve("token").toString(),1000)); }
+    @Test void theExportTurnsStaleOnlyOnARealPoseOrGeometryChange() {
+        String saved="{\"pan\":10.0,\"tilt\":5.0,\"zoom\":1.0,\"source\":\"measured\"}";
+        server.measured("cam-1",false,"r2",10.1,5.0);
+        assertFalse(export().movedSince("room-1","cam-1","mock-g0","r1",saved),"revision churn at the same pan/tilt");
+        server.measured("cam-1",false,"r3",11.0,5.0);
+        assertTrue(export().movedSince("room-1","cam-1","mock-g0","r1",saved),"another pose");
+        assertTrue(export().movedSince("room-1","cam-1","mock-g0","r1",null),"a camera saved without a pose compares revisions");
+        server.measured("cam-1",true,"r5",30.0,5.0);
+        assertFalse(export().movedSince("room-1","cam-1","mock-g0","r1",saved),"moving: hold, not stale");
+        server.measured("cam-1",false,"r1",10.0,5.0).transientPtz("cam-1","rx",Duration.ofSeconds(5));
+        assertFalse(export().movedSince("room-1","cam-1","mock-g0","r1",saved),"the telemetry transient: hold, not stale");
+        server.transientPtz("cam-1","rx",Duration.ZERO).geometry("cam-1","mock-g1",320,240);
+        assertTrue(export().movedSince("room-1","cam-1","mock-g0","r1",saved),"another image geometry");
+        server.geometry("cam-1","mock-g0",320,240).commanded("cam-1","cmd-2",0.1);
+        assertTrue(export().movedSince("room-1","cam-1","mock-g0","cmd-1",null));assertFalse(export().movedSince("room-1","cam-1","mock-g0","cmd-2",null));
+        server.offline("cam-1");
+        assertFalse(new LocalizationExportController(db,new ObjectMapper(),tracking).movedSince("room-1","cam-1","mock-g0","cmd-1",null),"no LHC client: cannot tell");
     }
     @Test void staleOfflineTimedOutAndChangingCamerasAreRefused() throws Exception {
         link("room-2");
@@ -280,6 +340,27 @@ class LhcControllerTest {
         coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),user(owner,"owner",Role.RECONSTRUCTOR)));
         assertTrue(inserts(mockDb).isEmpty());
     }
+    @Test void floorPointsAcceptAChurnedMeasuredRevisionAtTheSamePose() {
+        var mockDb=mock(JdbcTemplate.class);var controller=floorPoints(mockDb,mock(ObjectStorage.class));
+        when(mockDb.queryForList(contains("FROM room_tracking_cameras WHERE id=?"),any(UUID.class),eq(job))).thenAnswer(call -> {
+            var row=new HashMap<String,Object>(Map.of("id",call.getArgument(1),"name","PTZ","scene_version",3,"revision",UUID.randomUUID(),"image_width",320,"image_height",240,
+                    "points","[]","homography","[]","fit_error_meters",0.0,"updated_at",new java.sql.Timestamp(0)));
+            row.putAll(Map.of("source","lhc","lhc_camera_id","cam-1","geometry_revision","mock-g0","ptz_state_revision","r2","ptz_pose","{\"pan\":10.05}"));return List.of(row);
+        });
+        server.measured("cam-1",false,"r2",10.05,5.0);
+        var frozen=new TrackingController.PtzPoseBody(10.0,5.0,1.0,"measured");
+        var view=controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","r1",frozen,null),request(owner));
+        assertEquals(10.05,((com.fasterxml.jackson.databind.JsonNode)view.get("ptzPose")).path("pan").asDouble());
+        assertTrue(inserts(mockDb).getFirst().containsAll(List.of("r2","{\"pan\":10.05,\"tilt\":5.0,\"zoom\":1.0,\"source\":\"measured\"}")),inserts(mockDb).getFirst().toString());
+        // Pan/tilt beyond the tolerance, or no pose and another revision: the camera moved since the frozen frame.
+        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","r1",new TrackingController.PtzPoseBody(12.0,5.0,1.0,"measured"),null),request(owner)));
+        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","r1",null,null),request(owner)));
+        // LHC's telemetry transient while saving: the save waits for it instead of refusing.
+        server.transientPtz("cam-1","rx",Duration.ofMillis(1000));
+        controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","r2",frozen,null),request(owner));
+        assertEquals(2,inserts(mockDb).size());
+        assertThrows(IllegalArgumentException.class,() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","r2",new TrackingController.PtzPoseBody(Double.NaN,5.0,1.0,"measured"),null),request(owner)));
+    }
     @Test void floorPointsOfACommandedPtzWaitForItToSettle() throws Exception {
         var mockDb=mock(JdbcTemplate.class);var controller=floorPoints(mockDb,mock(ObjectStorage.class));
         when(mockDb.queryForList(contains("FROM room_tracking_cameras WHERE id=?"),any(UUID.class),eq(job))).thenAnswer(call -> {
@@ -288,11 +369,17 @@ class LhcControllerTest {
             row.putAll(Map.of("source","lhc","lhc_camera_id","cam-1","geometry_revision","mock-g0","ptz_state_revision","cmd-3"));return List.of(row);
         });
         server.commanded("cam-1","cmd-3",0.2);
-        var early=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3"),request(owner)));
-        assertTrue(early.getReason().startsWith("PTZ was moved recently"));
+        String movedAt=java.time.Instant.now().toString();
+        var early=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3",null,movedAt),request(owner)));
+        assertTrue(early.getReason().startsWith("PTZ was moved recently"));assertNotNull(early.getHeaders().getFirst("Retry-After"));
         Thread.sleep(650);
-        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-old"),request(owner)));
-        assertEquals("cmd-3",controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3"),request(owner)).get("ptzStateRevision"));
+        coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-old",null,java.time.Instant.now().toString()),request(owner)));
+        // The camera has settled now, but the points were matched on a frame taken while it was still moving, or on one without a time.
+        var settling=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3",null,movedAt),request(owner)));
+        assertTrue(settling.getReason().contains("still settling"),settling.getReason());assertFalse(settling.retryable);
+        var untimed=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3"),request(owner)));
+        assertTrue(untimed.getReason().contains("no capture time"),untimed.getReason());
+        assertEquals("cmd-3",controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","cmd-3",null,java.time.Instant.now().toString()),request(owner)).get("ptzStateRevision"));
         assertTrue(inserts(mockDb).getFirst().contains("cmd-3"));
     }
     @Test void aConcurrentSaveOfTheSameLhcCameraIsAConflict() {

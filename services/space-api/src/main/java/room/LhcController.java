@@ -22,6 +22,7 @@ public class LhcController {
     public record LinkRequest(String lhcRoomId) {}
     public record StreamRequest(String preferred_transport) {}
     @org.springframework.beans.factory.annotation.Value("${room.localizer.enabled:true}") boolean localizerEnabled=true;
+    @org.springframework.beans.factory.annotation.Value("${room.localizer.heartbeat:none}") String localizerHeartbeat="none";
 
     public LhcController(JdbcTemplate db,LhcClient lhc) { this.db=db;this.lhc=lhc; }
 
@@ -53,14 +54,21 @@ public class LhcController {
         return room;
     }
 
-    /** Whether this server locates cameras automatically (a localizer runs); without one the web offers floor points only. Any account. */
+    /**
+     * Whether this server locates cameras automatically (a localizer runs: enabled and, with room.localizer.heartbeat=db, its heartbeat is
+     * fresh); without one the web offers floor points only. Any account.
+     */
     @GetMapping("/v1/rooms/tracking/config")
-    public Map<String,Object> trackingConfig() { return Map.of("localizerEnabled",localizerEnabled); }
-    /** Rates the browser polls the snapshot proxy at: the server's per-camera spacing and the tracking rate (frames per second). */
+    public Map<String,Object> trackingConfig() { return Map.of("localizerEnabled",LhcAlignmentController.localizerAvailable(db,localizerEnabled,localizerHeartbeat)); }
+    /**
+     * Rates the browser polls the snapshot proxy at (the server's per-camera spacing, the tracking rate in frames per second) and the pan/tilt
+     * tolerance of one measured PTZ pose (device units), which the web uses to tell LHC's telemetry jitter from a moved camera.
+     */
     @GetMapping("/v1/rooms/lhc/config")
     public Map<String,Object> config(HttpServletRequest request) {
         lhc.requireAccount(request);
-        return Map.of("snapshotIntervalMs",lhc.settings.snapshotIntervalMs(),"trackingFps",lhc.settings.trackingFps(),"localizerEnabled",localizerEnabled);
+        return Map.of("snapshotIntervalMs",lhc.settings.snapshotIntervalMs(),"trackingFps",lhc.settings.trackingFps(),
+                "localizerEnabled",LhcAlignmentController.localizerAvailable(db,localizerEnabled,localizerHeartbeat),"ptzPoseTolerance",lhc.settings.poseTolerance());
     }
     @GetMapping("/v1/rooms/lhc/rooms")
     public JsonNode rooms(HttpServletRequest request) { lhc.requireAccount(request);return lhc.rooms(); }

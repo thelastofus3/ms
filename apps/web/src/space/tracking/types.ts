@@ -17,7 +17,7 @@ export type LocalizationMethod = "sift_pnp" | "aliked_lightglue_pnp" | "apriltag
 /** "self_fitted": focal length and distortion estimated from the one localization frame (uncertain). */
 export type IntrinsicsSource = "self_fitted" | "supplied" | "floor_points";
 export type AlignmentErrorCode = "NO_MATCH" | "INSUFFICIENT_INLIERS" | "AMBIGUOUS_POSE" | "INTRINSICS_MISSING" | "SCENE_MISMATCH" | "CAMERA_MOVING" | "FRAME_STALE" | "WORKER_TIMEOUT"
-  | "MAP_UNAVAILABLE" | "INVALID_FRAME" | "CALIBRATION_CHANGED" | "CANCELLED" | "WORKER_ERROR";
+  | "MAP_UNAVAILABLE" | "INVALID_FRAME" | "CALIBRATION_CHANGED" | "CANCELLED" | "WORKER_ERROR" | "GPU_BUSY";
 export type AlignmentStatus = "queued" | "loading_map" | "extracting" | "matching" | "estimating_pose" | "validating" | "localized" | "applied" | "failed" | "timeout" | "cancelled";
 /** Localizer numbers for a result, or for the best rejected hypothesis of a failure. `overlay` rows are [u, v, uProjected, vProjected], normalised 0-1. */
 export type AlignmentDiagnostics = { method?: LocalizationMethod; inliers?: number; matches?: number; inlierRatio?: number; reprojectionRmsePx?: number;
@@ -29,6 +29,8 @@ export type CameraCalibration = {
   geometry?: CameraGeometry | null;
   /** Where the frames come from; absent on older room services (= browser). LHC cameras keep the LHC id and the revisions their pose was found with. */
   source?: "browser" | "lhc"; lhcRoomId?: string | null; lhcCameraId?: string | null; geometryRevision?: string | null; ptzStateRevision?: string | null;
+  /** PTZ pose (LHC units) the camera was located or calibrated at; measured revisions churn, so it is compared within a tolerance. */
+  ptzPose?: { pan: number | null; tilt: number | null; zoom: number | null; source?: string | null } | null;
 };
 export type PoseLandmark = { x: number; y: number; z?: number; visibility?: number; presence?: number };
 export type ImageDetection = { x: number; y: number; width: number; height: number; confidence: number; source?: "object" | "pose" };

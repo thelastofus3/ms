@@ -157,8 +157,21 @@ class LhcClientTest {
         Thread.sleep(client.snapshotSpacingMs);
         var second=CompletableFuture.supplyAsync(() -> client.snapshot("room-2","cam-3",false));
         Thread.sleep(200);
+        start=System.nanoTime();
         assertSame(frame,client.snapshot("room-2","cam-3",false),"while the next fetch runs, the last frame is served");
+        assertTrue(Duration.ofNanos(System.nanoTime()-start).toMillis()<200,"at once, not after waiting for the fetch's lock");
         assertNotSame(frame,second.get(10,TimeUnit.SECONDS));
+    }
+    @Test void onePermitStaysReservedForLocatingAndFreshState() throws Exception {
+        var two=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,"",50,10000,2);
+        server.responseDelay(Duration.ofMillis(2500));
+        var preview=CompletableFuture.supplyAsync(() -> two.snapshot("room-2","cam-3",false));
+        Thread.sleep(200);
+        // The second preview call (another camera) finds the shared permit taken and must not use the reserved one.
+        coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_BUSY",() -> two.snapshot("room-1","cam-1",false));
+        var fresh=CompletableFuture.supplyAsync(() -> two.state("room-2","cam-3"));
+        assertEquals("cam-3",fresh.get(10,TimeUnit.SECONDS).path("camera_id").asText(),"a fresh /state still gets through");
+        preview.get(10,TimeUnit.SECONDS);
     }
     @Test void aFailedSnapshotIsRepeatedWithinTheSpacingWindowWithoutAskingLhc() {
         var first=coded(HttpStatus.SERVICE_UNAVAILABLE,"SOURCE_TIMEOUT",() -> client.snapshot("room-2","cam-4",false));
@@ -189,6 +202,23 @@ class LhcClientTest {
         var out=new java.io.ByteArrayOutputStream();javax.imageio.ImageIO.write(image,"jpg",out);
         assertTrue(LhcClient.difference(base,out.toByteArray())<3,"a person-sized change: "+LhcClient.difference(base,out.toByteArray()));
     }
+    static byte[] jpeg(java.awt.image.BufferedImage image) throws Exception { var out=new java.io.ByteArrayOutputStream();javax.imageio.ImageIO.write(image,"jpg",out);return out.toByteArray(); }
+    @Test void frameDifferenceIgnoresAGainStepAndALargePersonButNotATurnedCamera() throws Exception {
+        byte[] base=LhcTestServer.pattern(640,360,0);
+        var brighter=javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(base));
+        for(int y=0;y<brighter.getHeight();y++)for(int x=0;x<brighter.getWidth();x++) {
+            int rgb=brighter.getRGB(x,y),r=Math.min(255,(rgb>>16&255)+10),g=Math.min(255,(rgb>>8&255)+10),b=Math.min(255,(rgb&255)+10);
+            brighter.setRGB(x,y,r<<16|g<<8|b);
+        }
+        double gain=LhcClient.difference(base,jpeg(brighter));
+        assertTrue(gain<3,"a uniform +10 exposure/gain step is still the same view: "+gain);
+        var person=javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(base));var g=person.createGraphics();
+        g.setColor(new java.awt.Color(200,40,40));g.fillRect(200,0,190,360);g.dispose();   // about 30 % of the frame, full height
+        double large=LhcClient.difference(base,jpeg(person));
+        assertTrue(large<6,"a person over ~30 % of the tiles: "+large);
+        double turned=LhcClient.difference(base,LhcTestServer.pattern(640,360,60));
+        assertTrue(turned>6,"a turned camera: "+turned);
+    }
     @Test void aCommandedPtzCountsAsStillOnlyAfterItsRevisionSettledAndTheImageHolds() throws Exception {
         var ptz=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,LhcClient.Settings.defaults().ptz(600,200,6));
         server.commanded("cam-1","cmd-1",0.13);
@@ -196,7 +226,8 @@ class LhcClientTest {
         var early=coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> ptz.verifyCommanded("room-1","cam-1","cmd-1"));
         assertTrue(early.getReason().startsWith("PTZ was moved recently; waiting for it to settle ("),early.getReason());assertEquals("1",early.getHeaders().getFirst("Retry-After"));
         Thread.sleep(650);
-        var frames=ptz.verifyCommanded("room-1","cam-1","cmd-1");
+        var verified=ptz.verifyCommanded("room-1","cam-1","cmd-1");var frames=verified.frames();
+        assertEquals("cmd-1",verified.state().path("ptz").path("state_revision").asText(),"the /state after the frames is returned for reuse");
         assertEquals(2,frames.size());assertNotEquals(frames.get(0).frameId(),frames.get(1).frameId());
         assertTrue(Instant.parse(frames.get(1).capturedAt()).toEpochMilli()-Instant.parse(frames.get(0).capturedAt()).toEpochMilli()>=150);
         // Another commanded pose starts the wait again; an image still turning restarts it after the wait.
@@ -208,7 +239,9 @@ class LhcClientTest {
         server.view("cam-1",0,0);
         coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> ptz.verifyCommanded("room-1","cam-1","cmd-2"));
         Thread.sleep(650);
-        assertEquals(2,ptz.verifyCommanded("room-1","cam-1","cmd-2").size());
+        assertEquals(2,ptz.verifyCommanded("room-1","cam-1","cmd-2").frames().size());
+        assertTrue(ptz.settledAtMs("room-1","cam-1","cmd-2")<=System.currentTimeMillis(),"settled by now");
+        assertEquals(Long.MAX_VALUE,ptz.settledAtMs("room-1","cam-1","cmd-9"));
         assertTrue(server.requests().stream().noneMatch(r -> r.status()==429));
     }
 

@@ -66,7 +66,7 @@ def reconstruct(job, storage, work: Path, lease):
         work.mkdir(parents=True, exist_ok=True)
         (work / "batch-job.json").write_text(json.dumps(job, default=str))
         result = gpu_batch.run([sys.executable, "-m", "room_worker.batch_job", work], work, work / "logs" / "0-batch-job.log",
-                               env=environment, tick=tick, waiting=waiting)
+                               env=environment, tick=tick, waiting=waiting, kind="room")
         mirror()
         try:
             done = json.loads((work / "batch-result.json").read_text())

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -127,11 +128,55 @@ class DispatchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.dispatch([], None)
 
-    def test_a_card_busy_until_expiry_is_a_timeout_that_says_so(self):
+    def test_a_card_busy_until_expiry_is_gpu_busy_that_says_why(self):
         with self.assertRaises(loc.LocalizationError) as caught:
             self.dispatch([], None, job=fake_job(age=601), waiting_reason="turn")
-        self.assertEqual(caught.exception.code, "WORKER_TIMEOUT")
-        self.assertEqual(str(caught.exception), localize_dispatch.BUSY_MESSAGE)
+        self.assertEqual(caught.exception.code, "GPU_BUSY")
+        self.assertIn("busy with a room or avatar build", str(caught.exception))
+        with self.assertRaises(loc.LocalizationError) as caught:
+            self.dispatch([], None, job=fake_job(age=601), waiting_reason="busy")
+        self.assertEqual(caught.exception.code, "GPU_BUSY")
+        self.assertIn("other work on the server", str(caught.exception))
+
+    def test_waiting_longer_than_the_limit_for_free_card_memory_is_gpu_busy(self):
+        def run(args, cwd, log, env=None, tick=None, waiting=None, **options):
+            waiting("busy")
+            lease.waiting_since -= 61
+            tick()
+            raise AssertionError("tick must stop the wait")
+        job, lease = fake_job(), None
+        lease = BatchLease(job)
+        with patch.object(loc, "connect", FakeDatabase()), \
+             patch.object(loc, "prepare_alignment", return_value=(MANIFEST, Path("/scratch/room/attempt"), b"jpeg-bytes")):
+            try:
+                with self.assertRaises(loc.LocalizationError) as caught:
+                    process(self.storage, job, lease, run=run)
+            finally:
+                lease.done.set()
+        self.assertEqual(caught.exception.code, "GPU_BUSY")
+
+    def test_after_publishing_a_queued_alignment_ends_the_map_cache_prewarm(self):
+        def run(args, cwd, log, env=None, tick=None, waiting=None, **options):
+            folder = Path(args[-1])
+            (folder / "result.json").write_text(json.dumps({"result": json.loads(json.dumps(RESULT)), "timings": {}}))
+            tick()
+            tick()
+            self.assertFalse((folder / "stop").exists())
+            tick()
+            calls.append((folder / "stop").exists())
+            return gpu_batch.Result(0, "success")
+        calls, job = [], fake_job()
+        lease = BatchLease(job)
+        # publish: frame marked deleted, READY update; first look: nothing queued; next look (3 s later): one queued.
+        database = FakeDatabase([{"id": 1}, {"id": 1}, None, {"x": 1}])
+        with patch.object(loc, "connect", database), \
+             patch.object(loc, "prepare_alignment", return_value=(MANIFEST, Path("/scratch/room/attempt"), b"jpeg-bytes")), \
+             patch.object(localize_dispatch.time, "monotonic", side_effect=[float(i * 5) for i in range(100)]):
+            try:
+                process(self.storage, job, lease, run=run)
+            finally:
+                lease.done.set()
+        self.assertEqual(calls, [True])
 
     def test_a_lost_lease_stops_the_job_as_cancelled(self):
         steps = [{"stage": "match_room", "timings": {}}]
@@ -147,6 +192,89 @@ class DispatchTests(unittest.TestCase):
         localize_dispatch.clean_leftovers()
         self.assertFalse(leftover.exists())
         self.assertTrue((Path(self.folder.name) / "cache").exists())
+
+
+class GpuSlotTests(unittest.TestCase):
+    """The card's slot is held by another process: a build fails the alignment at once, a brief holder is waited for <= the limit."""
+
+    def setUp(self):
+        temp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(temp, ignore_errors=True))
+        self.gpu, self.work = temp / "gpu", temp / "work"
+        self.gpu.mkdir()
+        environment = patch.dict(os.environ, {"ROOM_GPU_BATCH": str(self.gpu), "ROOM_GPU_STATE": str(temp), "ROOM_LOCALIZER_WORK": str(self.work),
+                                              "ROOM_LOCALIZER_GPU_WAIT_S": "1.5"})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def hold(self, kind, pid=None):
+        """Holds dispatch.lock like another worker (flock is per open file, so this process counts as another holder)."""
+        import fcntl
+        lock = open(self.gpu / "dispatch.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if kind:
+            (self.gpu / "holder.json").write_text(json.dumps({"kind": kind, "pid": pid or os.getpid(), "since": 0}))
+        self.addCleanup(lock.close)
+        return lock
+
+    def test_holder_names_who_has_the_card(self):
+        self.assertIsNone(gpu_batch.holder())
+        lock = self.hold("room")
+        self.assertEqual(gpu_batch.holder(), "room")
+        (self.gpu / "holder.json").write_text(json.dumps({"kind": "avatar", "pid": 2 ** 22 + 12345, "since": 0}))
+        self.assertEqual(gpu_batch.holder(), "unknown", "a dead holder's file does not count")
+        lock.close()
+        self.assertIsNone(gpu_batch.holder())
+
+    def test_a_build_holding_the_card_fails_the_alignment_at_once_and_its_frame_is_deleted(self):
+        self.hold("avatar")
+        storage, database, job = FakeStorage(), FakeDatabase(), fake_job()
+        prepared = []
+        with patch.object(loc, "connect", database), patch.object(loc, "prepare_alignment", side_effect=lambda *a: prepared.append(1)):
+            started = time.monotonic()
+            self.assertFalse(localize_dispatch.dispatch(storage, job, run=lambda *a, **k: self.fail("no GPU job")))
+        self.assertLess(time.monotonic() - started, 1)
+        failed = [params for sql, params in database.calls if "state='FAILED'" in sql]
+        self.assertEqual(failed[0][1], "GPU_BUSY")
+        self.assertEqual(failed[0][0], "The server's graphics card is busy with an avatar build; try again later, or match four floor points.")
+        self.assertEqual(prepared, [], "nothing is read or written for an alignment that cannot run")
+        self.assertEqual(storage.deleted, ["frames/f.jpg"])
+        self.assertFalse((self.work / str(job["id"])).exists())
+
+    def test_an_unnamed_holder_while_a_room_job_runs_is_a_room_build(self):
+        self.hold(None)
+        with patch.object(loc, "connect", FakeDatabase([{"x": 1}])):
+            lease = BatchLease(fake_job())
+            with self.assertRaises(loc.LocalizationError) as caught:
+                localize_dispatch.wait_for_gpu(lease)
+        self.assertEqual(caught.exception.code, "GPU_BUSY")
+        self.assertIn("room build", str(caught.exception))
+
+    def test_a_brief_holder_is_waited_for_at_most_the_limit(self):
+        lock = self.hold("alignment")
+        database = FakeDatabase()
+        with patch.object(loc, "connect", database):
+            lease = BatchLease(fake_job())
+            started = time.monotonic()
+            with self.assertRaises(loc.LocalizationError) as caught:
+                localize_dispatch.wait_for_gpu(lease)
+            self.assertGreaterEqual(time.monotonic() - started, 1.4)
+            self.assertEqual(caught.exception.code, "GPU_BUSY")
+            self.assertEqual(lease.waiting, "brief")
+            import threading
+            threading.Timer(.5, lock.close).start()
+            localize_dispatch.wait_for_gpu(BatchLease(fake_job()))
+        progress = [params[0] for sql, params in database.calls if "progress=progress ||" in sql]
+        self.assertEqual(progress[0]["activity"], "Waiting for the server's graphics card: another camera alignment is finishing")
+
+    def test_the_heartbeat_marks_the_dispatcher_alive(self):
+        database = FakeDatabase()
+        with patch.object(loc, "connect", database):
+            localize_dispatch.beat(force=True)
+            localize_dispatch.beat()
+        beats = [sql for sql, _ in database.calls if "room_service_heartbeats" in sql]
+        self.assertEqual(len(beats), 1)
+        self.assertIn("ON CONFLICT (name) DO UPDATE SET beat_at=now()", beats[0])
 
 
 class EndToEndTests(unittest.TestCase):

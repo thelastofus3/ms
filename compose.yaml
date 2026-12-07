@@ -85,8 +85,13 @@ services:
       ROOM_LHC_ACCOUNTS: ${ROOM_LHC_ACCOUNTS:-}
       ROOM_LHC_SNAPSHOT_INTERVAL_MS: ${ROOM_LHC_SNAPSHOT_INTERVAL_MS:-100}
       ROOM_LHC_TRACKING_FPS: ${ROOM_LHC_TRACKING_FPS:-5}
+      # LHC calls in flight (one permit stays reserved for locate and /state) and the measured-PTZ pose tolerance (device units).
+      ROOM_LHC_MAX_CONCURRENT: ${ROOM_LHC_MAX_CONCURRENT:-8}
+      ROOM_LHC_PTZ_POSE_TOLERANCE: ${ROOM_LHC_PTZ_POSE_TOLERANCE:-0.2}
       # The room-localizer service runs here; false = automatic camera location refused (floor points only).
       ROOM_LOCALIZER_ENABLED: ${ROOM_LOCALIZER_ENABLED:-true}
+      # db = also require the localizer's heartbeat row (LHC dispatcher); none here (the room-localizer service has no heartbeat).
+      ROOM_LOCALIZER_HEARTBEAT: ${ROOM_LOCALIZER_HEARTBEAT:-none}
     volumes: ["${ROOM_LHC_TOKEN_DIR:-./.runtime/lhc-token}:/run/lhc-token:ro"]
     depends_on:
       room-db: { condition: service_healthy }

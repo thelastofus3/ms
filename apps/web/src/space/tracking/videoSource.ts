@@ -34,6 +34,8 @@ export type SnapshotOptions = {
 export class LhcSnapshotSource implements VideoSource {
   readonly kind = "lhc" as const;
   geometryRevision: string | null = null; ptzStateRevision: string | null = null;
+  /** X-Capture-Timestamp of the frame shown now (a commanded PTZ's floor points must be matched on a frame taken after it settled). */
+  capturedAt: string | null = null;
   /** The `/state` geometry revision the frames must carry; frames of another revision are dropped (contract rule). */
   expectedGeometry: string | null = null;
   private surface: Surface; private timer?: ReturnType<typeof setTimeout>; private repaint?: ReturnType<typeof setInterval>; private last?: Drawable; private abort = new AbortController(); private stopped = false; private failures = 0; private streamValue?: MediaStream;
@@ -98,7 +100,7 @@ export class LhcSnapshotSource implements VideoSource {
     this.repaint ??= setInterval(() => this.paint(), 250);
     this.lastFrameId = frame.frameId; this.frames++;
     if (typeof frame.ageMs === "number") { this.ages.push(frame.ageMs); if (this.ages.length > 30) this.ages.shift(); }
-    this.geometryRevision = frame.geometryRevision; this.ptzStateRevision = frame.ptzStateRevision;
+    this.geometryRevision = frame.geometryRevision; this.ptzStateRevision = frame.ptzStateRevision; this.capturedAt = frame.capturedAt;
     const { blob: _blob, ...meta } = frame;
     this.options.onFrame?.({ ...meta, width: image.width, height: image.height, receivedAt: Date.now() });
   }

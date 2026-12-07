@@ -138,8 +138,15 @@ def ensure_localizer_models(download: bool = False) -> dict[str, Path]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--download", action="store_true", help="explicitly install pinned model weights")
+    parser.add_argument("--check", action="store_true", help="only verify the installed weights (size and SHA-256); exit 1 if not")
     arguments = parser.parse_args()
-    for name, path in ensure_localizer_models(download=arguments.download).items():
+    try:
+        models = ensure_localizer_models(download=arguments.download and not arguments.check)
+    except RuntimeError as error:
+        if not arguments.check:
+            raise
+        raise SystemExit(str(error))
+    for name, path in models.items():
         print(f"{name}: verified {path.name}")
 
 

@@ -30,13 +30,20 @@ public class TrackingController {
     }
     /**
      * Floor-point calibration. For an LHC camera the browser sends source "lhc", lhcCameraId and the X-Geometry-Revision (and X-PTZ-State-Revision,
-     * if any) of the snapshot it matched the points on; source absent/"browser" = a webcam. Saving again as a browser camera clears the LHC fields.
+     * if any) of the snapshot it matched the points on, the camera's PTZ pose when that frame was frozen ({@code ptzPose}: pan, tilt, zoom,
+     * source of its /state) and the frame's X-Capture-Timestamp ({@code frameCapturedAt}; required for a commanded PTZ camera, whose frame
+     * must have been taken after it settled); source absent/"browser" = a webcam. Saving again as a browser camera clears the LHC fields.
      */
     public record CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points,
-            String source,String lhcCameraId,String geometryRevision,String ptzStateRevision) {
-        public CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points) { this(name,sceneVersion,imageWidth,imageHeight,points,null,null,null,null); }
+            String source,String lhcCameraId,String geometryRevision,String ptzStateRevision,PtzPoseBody ptzPose,String frameCapturedAt) {
+        public CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points) { this(name,sceneVersion,imageWidth,imageHeight,points,null,null,null,null,null,null); }
+        public CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points,String source,String lhcCameraId,String geometryRevision,String ptzStateRevision) {
+            this(name,sceneVersion,imageWidth,imageHeight,points,source,lhcCameraId,geometryRevision,ptzStateRevision,null,null);
+        }
     }
-    record Source(String source,String lhcRoomId,String lhcCameraId,String geometryRevision,String ptzStateRevision) { static final Source BROWSER=new Source("browser",null,null,null,null); }
+    /** PTZ pose an LHC frame was frozen at, as the browser read it from /state (LHC device units). */
+    public record PtzPoseBody(Double pan,Double tilt,Double zoom,String source) {}
+    record Source(String source,String lhcRoomId,String lhcCameraId,String geometryRevision,String ptzStateRevision,String ptzPose) { static final Source BROWSER=new Source("browser",null,null,null,null,null); }
     public record StopRequest(UUID streamId) {}
     public record Position(Double x,Double y,Double z) {}
     /** avatarId: the photo capture whose avatar this person was recognised as in the browser; absent for anonymous tracks. */
@@ -95,10 +102,14 @@ public class TrackingController {
         sourceFields(row,result);
         return result;
     }
-    /** source, lhcRoomId, lhcCameraId, geometryRevision, ptzStateRevision: the web compares them with LHC /state to notice a stale calibration. */
-    private static void sourceFields(Map<String,Object> row,Map<String,Object> result) {
+    /**
+     * source, lhcRoomId, lhcCameraId, geometryRevision, ptzStateRevision, ptzPose ({pan, tilt, zoom, source} measured when it was located): the
+     * web compares them with LHC /state to notice a stale calibration.
+     */
+    private void sourceFields(Map<String,Object> row,Map<String,Object> result) {
         result.put("source",row.getOrDefault("source","browser"));result.put("lhcRoomId",row.get("lhc_room_id"));result.put("lhcCameraId",row.get("lhc_camera_id"));
         result.put("geometryRevision",row.get("geometry_revision"));result.put("ptzStateRevision",row.get("ptz_state_revision"));
+        result.put("ptzPose",row.get("ptz_pose")==null ? null:decode(row.get("ptz_pose")));
     }
     /** Checks an LHC floor-point calibration against the camera's current LHC state (outside the database transaction). */
     private Source source(UUID job,CameraRequest body,HttpServletRequest request) {
@@ -114,18 +125,36 @@ public class TrackingController {
         lhc.requireAccount(request);String camera=LhcClient.camera(body.lhcCameraId());
         if(body.geometryRevision().isEmpty() || body.geometryRevision().length()>256 || body.ptzStateRevision()!=null && (body.ptzStateRevision().isEmpty() || body.ptzStateRevision().length()>256))
             throw new IllegalArgumentException("LHC revisions are 1 to 256 characters.");
+        var frozenPose=body.ptzPose();
+        if(frozenPose!=null && (frozenPose.source()!=null && frozenPose.source().length()>32 || !finite(frozenPose.pan()) || !finite(frozenPose.tilt()) || !finite(frozenPose.zoom())))
+            throw new IllegalArgumentException("The PTZ pose has finite pan, tilt and zoom values and a short source.");
+        if(body.frameCapturedAt()!=null && body.frameCapturedAt().length()>64)throw new IllegalArgumentException("The frame capture time is an ISO-8601 instant.");
         scene(job,owner(request),null,false);
-        String room=LhcController.linkedRoom(db,job);var state=lhc.state(room,camera);
+        // A measured PTZ camera's short telemetry transient (moving=null for 1-3 s) is read again before the answer is CAMERA_MOVING.
+        String room=LhcController.linkedRoom(db,job);var state=lhc.settledState(room,camera);
         String geometry=LhcClient.revision(state.path("video").path("geometry_revision"));
         if(geometry==null)throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera has no current image geometry (no frames). Retry when it is online.",true);
         if(!geometry.equals(body.geometryRevision()))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CALIBRATION_CHANGED","The LHC camera's image geometry changed since the snapshot these points were matched on. Take a new snapshot and match again.",false);
         var pose=LhcAlignmentController.ptz(state);String ptz=pose==null ? null:pose.revision();
-        if(ptz!=null && body.ptzStateRevision()!=null && !ptz.equals(body.ptzStateRevision()))
+        // The pose the points were matched at: the same revision, or (measured telemetry, whose revision churns) pan/tilt within the tolerance.
+        var frozen=PtzPose.saved(body.ptzStateRevision(),frozenPose==null || pose==null || pose.commanded() ? null:json.valueToTree(frozenPose),body.geometryRevision());
+        if(ptz!=null && body.ptzStateRevision()!=null && !PtzPose.same(frozen,pose,lhc.settings.poseTolerance()))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING","The PTZ camera moved since the snapshot these points were matched on. Take a new snapshot and match again.",true);
-        // A commanded PTZ camera: settled for ptz-settle-ms and its current image unchanged (LHC only knows where it was sent).
-        if(pose!=null && pose.commanded())lhc.verifyCommanded(room,camera,ptz);
-        return new Source("lhc",room,camera,geometry,ptz);
+        // A commanded PTZ camera: settled for ptz-settle-ms and its current image unchanged (LHC only knows where it was sent), and the frozen
+        // frame was taken after it settled.
+        if(pose!=null && pose.commanded()) {
+            lhc.verifyCommanded(room,camera,ptz);
+            long frozenAt=instant(body.frameCapturedAt()),settledAt=lhc.settledAtMs(room,camera,ptz);
+            if(frozenAt==Long.MIN_VALUE || frozenAt<settledAt)
+                throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING",frozenAt==Long.MIN_VALUE ? "The frame these points were matched on has no capture time, so it cannot be shown to follow the PTZ camera's last move. Take a new frame and match again."
+                        :"The frame these points were matched on was taken while the PTZ camera was still settling. Take a new frame and match again.",false);
+        }
+        return new Source("lhc",room,camera,geometry,ptz,pose==null ? null:encode(PtzPose.stored(pose)));
+    }
+    private static boolean finite(Double value) { return value==null || Double.isFinite(value); }
+    private static long instant(String value) {
+        try { return value==null ? Long.MIN_VALUE:java.time.Instant.parse(value).toEpochMilli(); } catch(java.time.format.DateTimeParseException e) { return Long.MIN_VALUE; }
     }
     private static ApiErrors.Coded savedTwice() { return new ApiErrors.Coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED","This LHC camera is already saved in this room. Update that camera instead.",false); }
     private void uniqueLhc(UUID job,UUID id,Source source) {
@@ -164,9 +193,9 @@ public class TrackingController {
             if(db.queryForObject("SELECT count(*) FROM room_tracking_cameras WHERE job_id=?",Long.class,job)>=16)
                 throw new IllegalArgumentException("A room can have at most 16 tracking cameras.");
             UUID id=UUID.randomUUID(),revision=UUID.randomUUID();uniqueLhc(job,id,source);
-            db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?,?)",
+            db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision,ptz_pose) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?,?,?::jsonb)",
                     id,job,body.name().trim(),body.sceneVersion(),revision,body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),
-                    source.source(),source.lhcRoomId(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision());
+                    source.source(),source.lhcRoomId(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision(),source.ptzPose());
             return view(camera(job,id,false));
         }); } catch(org.springframework.dao.DuplicateKeyException e) { throw duplicate(e); }
     }
@@ -176,9 +205,9 @@ public class TrackingController {
         try { return tx.execute(status -> {
             var scene=scene(job,owner(request),body==null ? null:body.sceneVersion(),true);camera(job,id,true);
             var fit=calibration(body);uniqueLhc(job,id,source);
-            db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_room_id=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
+            db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_room_id=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,ptz_pose=?::jsonb,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
                     body.name().trim(),body.sceneVersion(),UUID.randomUUID(),body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),
-                    source.source(),source.lhcRoomId(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision(),id,job);
+                    source.source(),source.lhcRoomId(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision(),source.ptzPose(),id,job);
             return view(camera(job,id,false));
         }); } catch(org.springframework.dao.DuplicateKeyException e) { throw duplicate(e); }
     }

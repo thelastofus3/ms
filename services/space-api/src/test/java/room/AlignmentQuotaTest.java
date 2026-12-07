@@ -48,7 +48,8 @@ class AlignmentQuotaTest {
                 "name text,scene_version int,image_width int,image_height int,frame_key text,manifest_key text,state text DEFAULT 'QUEUED',"+
                 "stage text DEFAULT 'queued',error text,progress text,result text,lease_token uuid,lease_until timestamp with time zone,"+
                 "frame_deleted_at timestamp,created_at timestamp DEFAULT now(),updated_at timestamp DEFAULT now(),applied_camera_id uuid,"+
-                "error_code text,timings text DEFAULT '{}',diagnostics text,frame_id text,source text DEFAULT 'browser',lhc_room_id text,lhc_camera_id text,geometry_revision text,ptz_state_revision text)");
+                "error_code text,timings text DEFAULT '{}',diagnostics text,frame_id text,source text DEFAULT 'browser',lhc_room_id text,lhc_camera_id text,geometry_revision text,ptz_state_revision text,ptz_pose text)");
+        db.execute("CREATE TABLE room_storage_allocations(object_key text PRIMARY KEY,owner text,released_at timestamp)");
         db.update("INSERT INTO room_jobs(id,owner,state) VALUES(?,?,'READY')",job,owner);
         var manager=new DataSourceTransactionManager(source) {
             @Override protected void doCommit(DefaultTransactionStatus status) {
@@ -162,6 +163,25 @@ class AlignmentQuotaTest {
             assertNotNull(db.queryForObject("SELECT frame_deleted_at FROM room_camera_alignments WHERE id=?",java.sql.Timestamp.class,id),"frame of "+id+" kept");
         assertNull(db.queryForObject("SELECT frame_deleted_at FROM room_camera_alignments WHERE id=?",java.sql.Timestamp.class,live));
         assertEquals(Set.of("camera-alignments/"+job+"/"+live+".jpg"),objects.keySet());assertEquals(objects.keySet(),allocations.keySet());
+    }
+    @Test void periodicSweepReleasesTheQuotaOfFramesALocalizerAlreadyDeletedOnce() {
+        UUID deleted=frame("READY",true);String key="camera-alignments/"+job+"/"+deleted+".jpg";
+        db.update("INSERT INTO room_storage_allocations(object_key,owner) VALUES(?,?)",key,owner);
+        doAnswer(call -> { allocations.remove(call.<String>getArgument(1));db.update("UPDATE room_storage_allocations SET released_at=now() WHERE object_key=?",call.<String>getArgument(1));return null; })
+                .when(quota).releaseVerifiedAbsent(anyString(),anyString());
+        controller.sweepFrames();
+        assertTrue(allocations.isEmpty(),"released although nobody polls the alignment");
+        controller.sweepFrames();
+        verify(quota,times(1)).releaseVerifiedAbsent(owner,key);
+        verify(storage,never()).delete(key);
+    }
+    @Test void withAHeartbeatSourceAutomaticLocateNeedsAFreshDispatcherHeartbeat() throws Exception {
+        controller.localizerHeartbeat="db";
+        assertEquals("LOCALIZER_UNAVAILABLE",assertThrows(ApiErrors.Coded.class,() -> controller.create(job,body(),request)).code);
+        db.execute("CREATE TABLE room_service_heartbeats(name text PRIMARY KEY,beat_at timestamp with time zone NOT NULL)");
+        db.update("INSERT INTO room_service_heartbeats(name,beat_at) VALUES('room_localizer',now())");
+        controller.create(job,body(),request);
+        assertEquals(1,objects.size());
     }
     @Test void withoutALocalizerNoFrameIsStoredForAutomaticLocate() throws Exception {
         controller.localizerEnabled=false;

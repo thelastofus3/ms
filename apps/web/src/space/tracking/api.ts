@@ -3,7 +3,9 @@ import type { AlignmentDiagnostics, AlignmentErrorCode, AlignmentStatus, CameraC
 
 const path = (jobId: string) => `/v1/rooms/jobs/${encodeURIComponent(jobId)}/tracking`;
 /** The LHC fields are sent only for LHC cameras (older room services reject unknown fields). */
-export type CameraDraft = { name: string; sceneVersion: number; imageWidth: number; imageHeight: number; points: Correspondence[]; source?: "lhc"; lhcCameraId?: string; geometryRevision?: string | null; ptzStateRevision?: string | null };
+export type CameraDraft = { name: string; sceneVersion: number; imageWidth: number; imageHeight: number; points: Correspondence[]; source?: "lhc"; lhcCameraId?: string; geometryRevision?: string | null; ptzStateRevision?: string | null;
+  /** PTZ pose when the matched frame was frozen, and that frame's X-Capture-Timestamp (a commanded PTZ's frame must follow its settling). */
+  ptzPose?: { pan: number | null; tilt: number | null; zoom: number | null; source?: string | null }; frameCapturedAt?: string };
 export const cameras = (jobId: string, signal?: AbortSignal) => request<CameraCalibration[]>(`${path(jobId)}/cameras`, undefined, signal);
 export const saveCamera = (jobId: string, cameraId: string | null, draft: CameraDraft, signal?: AbortSignal) => request<CameraCalibration>(`${path(jobId)}/cameras${cameraId ? `/${encodeURIComponent(cameraId)}` : ""}`, draft, signal);
 export const deleteCamera = (jobId: string, cameraId: string) => request<{ deleted: boolean }>(`${path(jobId)}/cameras/${encodeURIComponent(cameraId)}`, undefined, undefined, "DELETE");

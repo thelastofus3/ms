@@ -14,10 +14,11 @@ room:
     freshness-ms: ${ROOM_LHC_FRESHNESS_MS:2000}
     # Non-admin usernames allowed to use LHC cameras (comma-separated); administrators always are.
     accounts: ${ROOM_LHC_ACCOUNTS:}
-    # All LHC calls of this server together (LHC allows 800 per 10 s per client), and at most this many in flight.
+    # All LHC calls of this server together (LHC allows 800 per 10 s per client), and at most this many in flight (one of them is kept
+    # for locating and fresh /state reads; previews of a camera being fetched get its last frame instead of waiting).
     rate-limit: ${ROOM_LHC_RATE_LIMIT:600}
     rate-window-ms: ${ROOM_LHC_RATE_WINDOW_MS:10000}
-    max-concurrent: ${ROOM_LHC_MAX_CONCURRENT:4}
+    max-concurrent: ${ROOM_LHC_MAX_CONCURRENT:8}
     # Snapshots of one camera at least this far apart (LHC allows 13/s per camera; the proxy answers from its copy within it) and the
     # rate the browser polls a tracked LHC camera at (thumbnails stay at one per 10 s).
     snapshot-interval-ms: ${ROOM_LHC_SNAPSHOT_INTERVAL_MS:100}
@@ -28,9 +29,15 @@ room:
     ptz-settle-ms: ${ROOM_LHC_PTZ_SETTLE_MS:12000}
     ptz-verify-gap-ms: ${ROOM_LHC_PTZ_VERIFY_GAP_MS:1000}
     ptz-still-threshold: ${ROOM_LHC_PTZ_STILL_THRESHOLD:6}
+    # Pan/tilt difference (LHC device units) that still counts as one measured PTZ pose: LHC's state_revision changes for 1-3 s after
+    # idle polling although the camera did not move.
+    ptz-pose-tolerance: ${ROOM_LHC_PTZ_POSE_TOLERANCE:0.2}
   localizer:
     # false on servers without an automatic camera localizer: automatic locate answers 409 LOCALIZER_UNAVAILABLE, the web offers floor points.
     enabled: ${ROOM_LOCALIZER_ENABLED:true}
+    # db: automatic location also needs the localizer's heartbeat (room_service_heartbeats, younger than 90 s; the LHC dispatcher writes
+    # it every 30 s), so a dead dispatcher answers LOCALIZER_UNAVAILABLE instead of letting alignments expire; none: config only.
+    heartbeat: ${ROOM_LOCALIZER_HEARTBEAT:none}
     # Sweep that deletes stored alignment frames of finished alignments and of any older than an hour.
     frame-cleanup-ms: ${ROOM_LOCALIZER_FRAME_CLEANUP_MS:300000}
 spring:

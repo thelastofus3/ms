@@ -110,22 +110,49 @@ export function parseCameras(body: unknown): LhcCamera[] {
 /** Offline/unknown cameras, and cameras that give no snapshots, cannot be selected. */
 export const selectable = (camera: LhcCamera) => (camera.status === "online" || camera.status === "degraded") && camera.capabilities.snapshot;
 
-/** Why a saved LHC camera pose no longer holds, or null. `baseline` is the geometry/PTZ revision the pose was found with. */
-export function staleReason(camera: LhcCamera | null | undefined, baseline: { geometryRevision?: string | null; ptzStateRevision?: string | null } | null | undefined): string | null {
-  if (!camera || !baseline) return null;
-  if (baseline.geometryRevision && camera.video.geometryRevision && camera.video.geometryRevision !== baseline.geometryRevision) return "Stale: the camera's image geometry changed (resolution, crop or lens).";
+/** PTZ pose a camera was located or frozen at ({pan, tilt, zoom, source} of its LHC /state). */
+export type PtzPose = { pan: number | null; tilt: number | null; zoom: number | null; source?: string | null };
+export type PoseBaseline = { geometryRevision?: string | null; ptzStateRevision?: string | null; ptzPose?: PtzPose | null };
+/** Pan/tilt difference (LHC device units) that is still the same measured pose; the room service advertises it (`ptzPoseTolerance`). */
+let poseTolerance = 0.2;
+export const ptzPoseTolerance = () => poseTolerance;
+export const ptzPose = (camera: LhcCamera): PtzPose => ({ pan: camera.ptz.pan, tilt: camera.ptz.tilt, zoom: camera.ptz.zoom, source: camera.ptz.source });
+/**
+ * Whether a still, measured PTZ is at the saved pose: the same revision, or (LHC's measured state_revision changes for 1-3 s after idle
+ * polling although nothing moved) pan and tilt within the tolerance and the same zoom. Mirrors the room service's PtzPose.same.
+ */
+export function samePose(camera: LhcCamera, baseline: PoseBaseline, tolerance = poseTolerance): boolean {
+  if (baseline.ptzStateRevision && camera.ptz.stateRevision === baseline.ptzStateRevision) return true;
+  const saved = baseline.ptzPose, near = (a: number | null | undefined, b: number | null) => a != null && b != null && Math.abs(a - b) <= tolerance;
+  return !!saved && camera.ptz.source === "measured" && camera.ptz.moving === false && near(saved.pan, camera.ptz.pan) && near(saved.tilt, camera.ptz.tilt) && (saved.zoom ?? null) === camera.ptz.zoom;
+}
+/**
+ * Whether a saved LHC camera pose still holds: "ok"; "hold" while PTZ telemetry is moving or unknown (positions pause, the calibration is
+ * kept: LHC's short telemetry transients are not moves); "stale" when the geometry changed or the camera is still at another pose.
+ */
+export type PoseCheck = { state: "ok" } | { state: "hold" | "stale"; reason: string };
+export function poseCheck(camera: LhcCamera | null | undefined, baseline: PoseBaseline | null | undefined): PoseCheck {
+  if (!camera || !baseline) return { state: "ok" };
+  if (baseline.geometryRevision && camera.video.geometryRevision && camera.video.geometryRevision !== baseline.geometryRevision) return { state: "stale", reason: "Stale: the camera's image geometry changed (resolution, crop or lens)." };
+  if (camera.kind !== "ptz") return { state: "ok" };
   // Commanded PTZ (LHC reports where the camera was sent; moving is always null): only a new commanded revision means it moved.
-  if (camera.kind === "ptz" && camera.ptz.source === "commanded" && camera.ptz.stateRevision)
-    return baseline.ptzStateRevision && camera.ptz.stateRevision !== baseline.ptzStateRevision ? "Stale: the PTZ camera was sent to another position." : null;
-  if (camera.kind === "ptz" && camera.ptz.moving === true) return "Stale: the PTZ camera is moving.";
+  if (camera.ptz.source === "commanded" && camera.ptz.stateRevision)
+    return baseline.ptzStateRevision && camera.ptz.stateRevision !== baseline.ptzStateRevision ? { state: "stale", reason: "Stale: the PTZ camera was sent to another position." } : { state: "ok" };
+  if (camera.ptz.moving === true) return { state: "hold", reason: "Stale: the PTZ camera is moving." };
   // Unknown, commanded or unrevisioned PTZ telemetry never confirms a still camera (same rule as the room service's locate/floor points).
-  if (camera.kind === "ptz" && (camera.ptz.moving !== false || camera.ptz.source !== "measured" || !camera.ptz.stateRevision)) return "Stale: PTZ state unknown — LHC cannot confirm this camera is still.";
-  if (camera.kind === "ptz" && baseline.ptzStateRevision && camera.ptz.stateRevision && camera.ptz.stateRevision !== baseline.ptzStateRevision) return "Stale: the PTZ camera moved to another position.";
-  return null;
+  if (camera.ptz.moving !== false || camera.ptz.source !== "measured" || !camera.ptz.stateRevision) return { state: "hold", reason: "Stale: PTZ state unknown — LHC cannot confirm this camera is still." };
+  if (baseline.ptzStateRevision && !samePose(camera, baseline)) return { state: "stale", reason: "Stale: the PTZ camera moved to another position." };
+  return { state: "ok" };
+}
+/** Why a saved LHC camera pose does not hold right now (moving/unknown PTZ included), or null. */
+export function staleReason(camera: LhcCamera | null | undefined, baseline: PoseBaseline | null | undefined): string | null {
+  const check = poseCheck(camera, baseline);
+  return check.state === "ok" ? null : check.reason;
 }
 /** Fields a saved camera keeps for an LHC source; older room services do not know them, so browser cameras never send them. */
-export const lhcCameraFields = (cameraId: string, frame: { geometryRevision: string | null; ptzStateRevision: string | null }) =>
-  ({ source: "lhc" as const, lhcCameraId: cameraId, geometryRevision: frame.geometryRevision, ptzStateRevision: frame.ptzStateRevision });
+export const lhcCameraFields = (cameraId: string, frame: { geometryRevision: string | null; ptzStateRevision: string | null; ptzPose?: PtzPose | null; capturedAt?: string | null }) =>
+  ({ source: "lhc" as const, lhcCameraId: cameraId, geometryRevision: frame.geometryRevision, ptzStateRevision: frame.ptzStateRevision,
+    ...(frame.ptzPose ? { ptzPose: frame.ptzPose } : {}), ...(frame.capturedAt ? { frameCapturedAt: frame.capturedAt } : {}) });
 export const isLhcCamera = (camera: CameraCalibration) => camera.source === "lhc" || !!camera.lhcCameraId;
 /** A saved camera is an LHC camera of one LHC room: after relinking the room, cameras of the previous LHC room do not match. */
 export const savedFor = (camera: CameraCalibration, roomId: string, cameraId: string) => camera.lhcRoomId === roomId && camera.lhcCameraId === cameraId;
@@ -161,6 +188,8 @@ export async function config(signal?: AbortSignal): Promise<LhcConfig> {
     const data = record(await lhcRequest<unknown>(`${lhcBase}/config`, undefined, signal));
     const interval = num(data?.snapshotIntervalMs), fps = num(data?.trackingFps);
     setRates(interval && fps ? { snapshotIntervalMs: interval, trackingFps: fps } : null);
+    const tolerance = num(data?.ptzPoseTolerance);
+    if (tolerance != null && tolerance >= 0) poseTolerance = tolerance;
     return { ...currentRates, localizerEnabled: bool(data?.localizerEnabled) ?? true };
   } catch (error) {
     if (error instanceof LhcError && error.status === 404 && !error.code) { setRates(null); return { ...currentRates, localizerEnabled: true }; }
