@@ -127,8 +127,8 @@ services:
       # Per-revision room map cache (SIFT, retrieval, ALIKED subset), least recently used rooms evicted above the cap.
       ROOM_LOCALIZER_CACHE: /cache
       ROOM_LOCALIZER_CACHE_GIB: ${ROOM_LOCALIZER_CACHE_GIB:-8}
-      ROOM_LOCALIZER_WARM_TIMEOUT_S: ${ROOM_LOCALIZER_WARM_TIMEOUT_S:-30}
-      ROOM_LOCALIZER_COLD_TIMEOUT_S: ${ROOM_LOCALIZER_COLD_TIMEOUT_S:-90}
+      ROOM_LOCALIZER_WARM_TIMEOUT_S: ${ROOM_LOCALIZER_WARM_TIMEOUT_S:-120}
+      ROOM_LOCALIZER_COLD_TIMEOUT_S: ${ROOM_LOCALIZER_COLD_TIMEOUT_S:-300}
       # 1 = previous COLMAP-subprocess path (comparison baseline, one release).
       ROOM_LOCALIZER_LEGACY: ${ROOM_LOCALIZER_LEGACY:-0}
     volumes: ["room-scratch:/scratch:ro", "room-localizer-cache:/cache"]

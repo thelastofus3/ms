@@ -153,8 +153,8 @@ class DeadlineLease:
 class Engine:
     def __init__(self, root=None, models=None, load=True, threads=None):
         self.root = Path(root or map_cache.default_root())
-        self.warm_seconds = float(os.environ.get("ROOM_LOCALIZER_WARM_TIMEOUT_S", "30"))
-        self.cold_seconds = float(os.environ.get("ROOM_LOCALIZER_COLD_TIMEOUT_S", "90"))
+        self.warm_seconds = float(os.environ.get("ROOM_LOCALIZER_WARM_TIMEOUT_S", "120"))
+        self.cold_seconds = float(os.environ.get("ROOM_LOCALIZER_COLD_TIMEOUT_S", "300"))
         self.threads = threads or default_threads()
         self.models = models if models is not None else (load_models(self.threads) if load else None)
         self.maps = collections.OrderedDict()
