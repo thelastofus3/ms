@@ -19,30 +19,46 @@ export type LhcCamera = {
   serverTime?: string | null;
 };
 export type LhcFrame = { blob: Blob; frameId: string | null; capturedAt: string | null; timestampSource: string | null; geometryRevision: string | null; ptzStateRevision: string | null };
-export type LhcErrorKind = "not_configured" | "unavailable" | "rate_limited" | "token" | "stale" | "invalid" | "other";
+export type LhcErrorKind = "not_configured" | "forbidden_account" | "unavailable" | "rate_limited" | "token" | "stale" | "invalid" | "other";
 
 export class LhcError extends Error {
-  constructor(readonly kind: LhcErrorKind, text: string, readonly status: number, readonly code: string | null = null) { super(text); this.name = "LhcError"; }
+  constructor(readonly kind: LhcErrorKind, text: string, readonly status: number, readonly code: string | null = null, readonly retryAfterMs = 0) { super(text); this.name = "LhcError"; }
   get retryable() { return this.kind === "unavailable" || this.kind === "rate_limited" || this.kind === "stale"; }
+  /** This server has no LHC source for this account: not configured, an older room API (404 without a code), or the account may not use LHC. */
+  get hidesSource() { return this.kind === "not_configured" || this.kind === "forbidden_account" || this.status === 404 && !this.code; }
 }
 export const TOKEN_REJECTED = "LHC token rejected — ask the LHC admin for a new token.";
-/** Maps a proxied LHC failure (our `{message, code, retryable}` or LHC's `{schema_version, error:{...}}`) to what the UI does with it. */
-export function lhcError(status: number, body: unknown): LhcError {
+/**
+ * Maps a proxied LHC failure (our `{message, code, retryable, retryAfterSeconds}` or LHC's `{schema_version, error:{...}}`) to what the UI
+ * does with it: by code first, then by the `retryable` flag. `retryAfterSeconds` (body or Retry-After header) sets the earliest retry.
+ */
+export function lhcError(status: number, body: unknown, retryAfterHeader?: string | null): LhcError {
   const data = record(body), nested = record(data?.error);
-  const code = str(nested?.code ?? data?.code), text = str(nested?.message ?? data?.message);
-  if (status === 404 && code === "LHC_NOT_CONFIGURED") return new LhcError("not_configured", "LHC cameras are not configured on this server.", status, code);
-  if (code === "FRAME_STALE") return new LhcError("stale", "Camera frames are stale (camera degraded), retrying.", status, code);
-  if (status === 503) return new LhcError("unavailable", code === "CAMERA_OFFLINE" || !code ? "Camera offline, retrying." : `LHC camera unavailable${text ? `: ${text}` : ""}, retrying.`, status, code);
-  if (status === 504) return new LhcError("unavailable", "LHC source timeout, retrying.", status, code);
-  if (status === 429) return new LhcError("rate_limited", "LHC request limit reached, waiting before the next request.", status, code);
-  if (status === 502) return code === "LHC_CONTRACT_UNSUPPORTED" || /contract/i.test(text ?? "") ? new LhcError("other", text ?? "LHC contract version unsupported.", status, code) : new LhcError("token", TOKEN_REJECTED, status, code);
-  if (status === 409 && code === "STREAM_UNSUPPORTED") return new LhcError("other", "LHC offers no video stream yet; snapshot mode is used.", status, code);
-  return new LhcError("other", text || `LHC request failed (${status}).`, status, code);
+  const code = str(nested?.code ?? data?.code), text = str(nested?.message ?? data?.message), retryable = bool(nested?.retryable ?? data?.retryable);
+  const after = num(data?.retryAfterSeconds) ?? (retryAfterHeader && /^\d{1,4}$/.test(retryAfterHeader.trim()) ? Number(retryAfterHeader.trim()) : null);
+  const error = (kind: LhcErrorKind, message: string) => new LhcError(kind, message, status, code, kind === "rate_limited" || after !== null ? Math.max(0, (after ?? 1) * 1000) : 0);
+  switch (code) {
+    case "LHC_NOT_CONFIGURED": return error("not_configured", "LHC cameras are not configured on this server.");
+    case "LHC_FORBIDDEN_ACCOUNT": return error("forbidden_account", text || "This account may not use LHC cameras.");
+    case "LHC_UNAUTHORIZED": case "LHC_TOKEN_UNAVAILABLE": return error("token", TOKEN_REJECTED);
+    case "LHC_FORBIDDEN": return error("other", "LHC token lacks permission for this camera.");
+    case "LHC_UNAVAILABLE": case "LHC_BUSY": return error("unavailable", "LHC is unavailable right now, retrying.");
+    case "FRAME_STALE": return error("stale", "Camera frames are stale (camera degraded), retrying.");
+    case "CAMERA_OFFLINE": return error("unavailable", "Camera offline, retrying.");
+    case "SOURCE_TIMEOUT": return error("unavailable", "LHC source timeout, retrying.");
+    case "RATE_LIMITED": return error("rate_limited", "LHC request limit reached, waiting before the next request.");
+    case "INVALID_FRAME": case "LHC_REQUEST_REJECTED": return error("other", "LHC could not serve this request. Try again later or choose another camera.");
+    case "LHC_CONTRACT_UNSUPPORTED": return error("other", text || "LHC contract version unsupported.");
+    case "STREAM_UNSUPPORTED": return error("other", "LHC offers no video stream yet; snapshot mode is used.");
+  }
+  if (status === 429) return error("rate_limited", "LHC request limit reached, waiting before the next request.");
+  if (retryable === true || retryable === null && (status === 503 || status === 504)) return error("unavailable", status === 504 ? "LHC source timeout, retrying." : `LHC camera unavailable${text ? `: ${text}` : ""}, retrying.`);
+  return error("other", text || `LHC request failed (${status}).`);
 }
-/** Delay before the next request after a failure: 429 waits ≥1 s, 10 s when repeated; unavailability backs off up to 10 s. */
+/** Delay before the next request after a failure: 429 waits ≥1 s (or the server's Retry-After), 10 s when repeated; unavailability backs off up to 10 s. */
 export function retryDelay(error: LhcError, repeats: number): number {
-  if (error.kind === "rate_limited") return repeats > 1 ? 10000 : 1000;
-  if (error.kind === "unavailable" || error.kind === "stale") return Math.min(10000, 2000 * 2 ** Math.max(0, repeats - 1));
+  if (error.kind === "rate_limited") return Math.max(error.retryAfterMs, repeats > 1 ? 10000 : 1000);
+  if (error.kind === "unavailable" || error.kind === "stale") return Math.max(error.retryAfterMs, Math.min(10000, 2000 * 2 ** Math.max(0, repeats - 1)));
   return 10000;
 }
 
@@ -90,27 +106,34 @@ export function staleReason(camera: LhcCamera | null | undefined, baseline: { ge
   if (!camera || !baseline) return null;
   if (baseline.geometryRevision && camera.video.geometryRevision && camera.video.geometryRevision !== baseline.geometryRevision) return "Stale: the camera's image geometry changed (resolution, crop or lens).";
   if (camera.kind === "ptz" && camera.ptz.moving === true) return "Stale: the PTZ camera is moving.";
+  // Unknown, commanded or unrevisioned PTZ telemetry never confirms a still camera (same rule as the room service's locate/floor points).
+  if (camera.kind === "ptz" && (camera.ptz.moving !== false || camera.ptz.source !== "measured" || !camera.ptz.stateRevision)) return "Stale: PTZ state unknown — LHC cannot confirm this camera is still.";
   if (camera.kind === "ptz" && baseline.ptzStateRevision && camera.ptz.stateRevision && camera.ptz.stateRevision !== baseline.ptzStateRevision) return "Stale: the PTZ camera moved to another position.";
   return null;
 }
 /** Fields a saved camera keeps for an LHC source; older room services do not know them, so browser cameras never send them. */
-export const lhcCameraFields = (cameraId: string, frame: { geometryRevision: string | null; ptzStateRevision: string | null } | null) =>
-  ({ source: "lhc" as const, lhcCameraId: cameraId, geometryRevision: frame?.geometryRevision ?? null, ptzStateRevision: frame?.ptzStateRevision ?? null });
+export const lhcCameraFields = (cameraId: string, frame: { geometryRevision: string | null; ptzStateRevision: string | null }) =>
+  ({ source: "lhc" as const, lhcCameraId: cameraId, geometryRevision: frame.geometryRevision, ptzStateRevision: frame.ptzStateRevision });
 export const isLhcCamera = (camera: CameraCalibration) => camera.source === "lhc" || !!camera.lhcCameraId;
+/** A saved camera is an LHC camera of one LHC room: after relinking the room, cameras of the previous LHC room do not match. */
+export const savedFor = (camera: CameraCalibration, roomId: string, cameraId: string) => camera.lhcRoomId === roomId && camera.lhcCameraId === cameraId;
 
-const lhcRequest = async <T>(path: string, body?: unknown, signal?: AbortSignal, method?: "PUT" | "DELETE"): Promise<T> => {
-  try { return await request<T>(path, body, signal, method); }
+const lhcRequest = async <T>(path: string, body?: unknown, signal?: AbortSignal, method?: "PUT" | "DELETE", timeoutMs?: number): Promise<T> => {
+  try { return await request<T>(path, body, signal, method, timeoutMs); }
   catch (error) {
     if (signal?.aborted) throw error;
-    if (error instanceof RoomServiceError) throw lhcError(error.status, { message: error.message, code: error.code });
+    if (error instanceof RoomServiceError) throw lhcError(error.status, { ...error.body, message: error.message, code: error.code }, error.retryAfter);
     throw new LhcError("unavailable", "Cannot reach the room service, retrying.", 0);
   }
 };
 export const rooms = async (signal?: AbortSignal) => parseRooms(await lhcRequest<unknown>(`${lhcBase}/rooms`, undefined, signal));
 export const cameras = async (roomId: string, signal?: AbortSignal, onlineOnly = false) => parseCameras(await lhcRequest<unknown>(`${roomPath(roomId)}/cameras${onlineOnly ? "?status=online" : ""}`, undefined, signal));
 export const cameraState = async (roomId: string, cameraId: string, signal?: AbortSignal) => parseCamera(await lhcRequest<unknown>(`${cameraPath(roomId, cameraId)}/state`, undefined, signal));
-/** LHC answers 429 to a second snapshot of one camera within a second: thumbnails and slots of this tab share this spacing. */
-export const SNAPSHOT_SPACING_MS = 1050;
+/**
+ * LHC answers 429 to a second snapshot of one camera within a second, and the room service answers from its copy for 1.1 s after its own
+ * fetch ended: thumbnails and slots of this tab wait this long after the previous snapshot of a camera ended, so each one is a new frame.
+ */
+export const SNAPSHOT_SPACING_MS = 1250;
 const snapshotTimes = new Map<string, number>();
 export async function snapshot(roomId: string, cameraId: string, signal?: AbortSignal): Promise<LhcFrame> {
   const key = `${roomId}/${cameraId}`, wait = (snapshotTimes.get(key) ?? -Infinity) + SNAPSHOT_SPACING_MS - Date.now();
@@ -120,19 +143,23 @@ export async function snapshot(roomId: string, cameraId: string, signal?: AbortS
   });
   signal?.throwIfAborted();
   snapshotTimes.set(key, Date.now());
-  let response: Response;
-  try { response = await fetch(`${cameraPath(roomId, cameraId)}/snapshot`, { credentials: "same-origin", cache: "no-store", signal }); }
-  catch (error) { if (signal?.aborted) throw error; throw new LhcError("unavailable", "Cannot reach the room service, retrying.", 0); }
-  if (!response.ok) throw lhcError(response.status, await response.json().catch(() => ({})));
-  const header = (name: string) => response.headers.get(name);
-  return { blob: await response.blob(), frameId: header("X-Frame-Id"), capturedAt: header("X-Capture-Timestamp"), timestampSource: header("X-Timestamp-Source"), geometryRevision: header("X-Geometry-Revision"), ptzStateRevision: header("X-PTZ-State-Revision") };
+  try {
+    let response: Response;
+    try { response = await fetch(`${cameraPath(roomId, cameraId)}/snapshot`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15000)]) }); }
+    catch (error) { if (signal?.aborted) throw error; throw new LhcError("unavailable", "Cannot reach the room service, retrying.", 0); }
+    if (!response.ok) throw lhcError(response.status, await response.json().catch(() => ({})), response.headers.get("Retry-After"));
+    const header = (name: string) => response.headers.get(name);
+    return { blob: await response.blob(), frameId: header("X-Frame-Id"), capturedAt: header("X-Capture-Timestamp"), timestampSource: header("X-Timestamp-Source"), geometryRevision: header("X-Geometry-Revision"), ptzStateRevision: header("X-PTZ-State-Revision") };
+  } finally { snapshotTimes.set(key, Date.now()); }
 }
-/** The LHC room linked to a room job; null when none (or the service does not report it). */
+/** The LHC room linked to a room job; null only when it is not linked (404 LHC_NOT_LINKED). Other failures are thrown, never read as "no link". */
 export async function linkedRoom(jobId: string, signal?: AbortSignal): Promise<string | null> {
-  try { const data = record(await request<unknown>(`${jobPath(jobId)}/lhc-link`, undefined, signal)); return str(field(data, "lhc_room_id")); }
-  catch (error) { if (signal?.aborted) throw error; return null; }
+  try { const data = record(await lhcRequest<unknown>(`${jobPath(jobId)}/lhc-link`, undefined, signal)); return str(field(data, "lhc_room_id")); }
+  catch (error) { if (error instanceof LhcError && error.status === 404 && error.code === "LHC_NOT_LINKED") return null; throw error; }
 }
 export const link = (jobId: string, lhcRoomId: string, signal?: AbortSignal) => lhcRequest<unknown>(`${jobPath(jobId)}/lhc-link`, { lhcRoomId }, signal, "PUT");
 /** Server-side localization from fresh LHC snapshots; the result is polled and applied like a browser-frame alignment. */
+/** The room service takes two spaced, checked snapshots before it answers (up to ~30 s when LHC is slow). */
+export const LOCATE_TIMEOUT_MS = 30000;
 export const locate = (jobId: string, body: { lhcCameraId: string; name: string; cameraId: string | null }, signal?: AbortSignal) =>
-  lhcRequest<CameraAlignment>(`${jobPath(jobId)}/tracking/alignments/lhc`, { lhcCameraId: body.lhcCameraId, name: body.name, ...(body.cameraId ? { cameraId: body.cameraId } : {}) }, signal);
+  lhcRequest<CameraAlignment>(`${jobPath(jobId)}/tracking/alignments/lhc`, { lhcCameraId: body.lhcCameraId, name: body.name, ...(body.cameraId ? { cameraId: body.cameraId } : {}) }, signal, undefined, LOCATE_TIMEOUT_MS);

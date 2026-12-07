@@ -30,6 +30,9 @@ public class ApiErrors {
     ResponseEntity<?> coded(Coded e) {
         var body=new java.util.LinkedHashMap<String,Object>();body.put("message",e.getReason());body.put("code",e.code);body.put("retryable",e.retryable);
         if(e.lhcRequestId!=null)body.put("lhcRequestId",e.lhcRequestId);
+        // Browsers read Retry-After of a same-origin fetch, but the body copy survives proxies that drop it.
+        var retryAfter=e.getHeaders().getFirst(HttpHeaders.RETRY_AFTER);
+        if(retryAfter!=null)try { body.put("retryAfterSeconds",Long.parseLong(retryAfter)); } catch(NumberFormatException ignored) { /* Header only. */ }
         return ResponseEntity.status(e.getStatusCode()).headers(e.getHeaders()).body(body);
     }
     @ExceptionHandler(ResponseStatusException.class)

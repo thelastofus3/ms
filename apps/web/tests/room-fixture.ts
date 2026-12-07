@@ -39,6 +39,8 @@ export async function reconstructedRoom(page: Page, sessionValid: () => boolean 
     const path = new URL(route.request().url()).pathname;
     if (!sessionValid()) return route.fulfill({ status: 401, json: { message: "Session expired" } });
     if (path === "/v1/rooms/quota") return route.fulfill({ json: testQuota });
+    // An API without the LHC proxy (404 without a code): the LHC source stays hidden.
+    if (path.startsWith("/v1/rooms/lhc/") || path.endsWith("/lhc-link")) return route.fulfill({ status: 404, json: { message: "Not Found" } });
     return route.fulfill({ json: path.endsWith("/auth/me") ? account : path.endsWith("/manifest") ? manifest : path.endsWith("/jobs") ? [reconstructedJob] : path.endsWith("/tracking") ? { cameras: [] } : path.endsWith("/cameras") ? [] : reconstructedJob });
   });
   await page.route("**/test-storage/*", route => route.fulfill({ contentType: "application/octet-stream", body: route.request().url().endsWith("floor.glb") ? collision : splats }));

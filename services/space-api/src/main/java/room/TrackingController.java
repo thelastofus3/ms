@@ -36,7 +36,7 @@ public class TrackingController {
             String source,String lhcCameraId,String geometryRevision,String ptzStateRevision) {
         public CameraRequest(String name,Integer sceneVersion,Integer imageWidth,Integer imageHeight,List<TrackingHomography.Pair> points) { this(name,sceneVersion,imageWidth,imageHeight,points,null,null,null,null); }
     }
-    record Source(String source,String lhcCameraId,String geometryRevision,String ptzStateRevision) { static final Source BROWSER=new Source("browser",null,null,null); }
+    record Source(String source,String lhcRoomId,String lhcCameraId,String geometryRevision,String ptzStateRevision) { static final Source BROWSER=new Source("browser",null,null,null,null); }
     public record StopRequest(UUID streamId) {}
     public record Position(Double x,Double y,Double z) {}
     /** avatarId: the photo capture whose avatar this person was recognised as in the browser; absent for anonymous tracks. */
@@ -95,9 +95,9 @@ public class TrackingController {
         sourceFields(row,result);
         return result;
     }
-    /** source, lhcCameraId, geometryRevision, ptzStateRevision: the web compares them with LHC /state to notice a stale calibration. */
+    /** source, lhcRoomId, lhcCameraId, geometryRevision, ptzStateRevision: the web compares them with LHC /state to notice a stale calibration. */
     private static void sourceFields(Map<String,Object> row,Map<String,Object> result) {
-        result.put("source",row.getOrDefault("source","browser"));result.put("lhcCameraId",row.get("lhc_camera_id"));
+        result.put("source",row.getOrDefault("source","browser"));result.put("lhcRoomId",row.get("lhc_room_id"));result.put("lhcCameraId",row.get("lhc_camera_id"));
         result.put("geometryRevision",row.get("geometry_revision"));result.put("ptzStateRevision",row.get("ptz_state_revision"));
     }
     /** Checks an LHC floor-point calibration against the camera's current LHC state (outside the database transaction). */
@@ -111,21 +111,28 @@ public class TrackingController {
         }
         if(body.geometryRevision()==null)throw new IllegalArgumentException("An LHC camera needs the X-Geometry-Revision of the snapshot its points were matched on.");
         if(lhc==null)throw new ApiErrors.Coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED","LHC cameras are not configured on this server.",false);
-        lhc.requireConfigured();String camera=LhcClient.camera(body.lhcCameraId());
+        lhc.requireAccount(request);String camera=LhcClient.camera(body.lhcCameraId());
+        if(body.geometryRevision().isEmpty() || body.geometryRevision().length()>256 || body.ptzStateRevision()!=null && (body.ptzStateRevision().isEmpty() || body.ptzStateRevision().length()>256))
+            throw new IllegalArgumentException("LHC revisions are 1 to 256 characters.");
         scene(job,owner(request),null,false);
         String room=LhcController.linkedRoom(db,job);var state=lhc.state(room,camera);
-        String geometry=LhcAlignmentController.text(state.path("video").path("geometry_revision"));
+        String geometry=LhcClient.revision(state.path("video").path("geometry_revision"));
         if(geometry==null)throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera has no current image geometry (no frames). Retry when it is online.",true);
         if(!geometry.equals(body.geometryRevision()))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CALIBRATION_CHANGED","The LHC camera's image geometry changed since the snapshot these points were matched on. Take a new snapshot and match again.",false);
         String ptz=LhcAlignmentController.still(state);
         if(ptz!=null && body.ptzStateRevision()!=null && !ptz.equals(body.ptzStateRevision()))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"CAMERA_MOVING","The PTZ camera moved since the snapshot these points were matched on. Take a new snapshot and match again.",true);
-        return new Source("lhc",camera,geometry,ptz);
+        return new Source("lhc",room,camera,geometry,ptz);
     }
+    private static ApiErrors.Coded savedTwice() { return new ApiErrors.Coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED","This LHC camera is already saved in this room. Update that camera instead.",false); }
     private void uniqueLhc(UUID job,UUID id,Source source) {
-        if(source.lhcCameraId()!=null && !db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_camera_id=? AND id<>?",job,source.lhcCameraId(),id).isEmpty())
-            throw new ApiErrors.Coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED","This LHC camera is already saved in this room. Update that camera instead.",false);
+        if(source.lhcCameraId()!=null && !db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_room_id=? AND lhc_camera_id=? AND id<>?",job,source.lhcRoomId(),source.lhcCameraId(),id).isEmpty())
+            throw savedTwice();
+    }
+    /** A concurrent save of the same LHC camera loses on the unique index (room_tracking_cameras_lhc); other duplicates stay server errors. */
+    static RuntimeException duplicate(org.springframework.dao.DuplicateKeyException e) {
+        return String.valueOf(e.getMessage()).contains("room_tracking_cameras_lhc") ? savedTwice():e;
     }
     /** Where the camera stands, worked out from the same floor matches; null when they do not describe an ordinary lens well. */
     private String geometry(TrackingHomography.Fit fit,CameraRequest body,Scene scene) {
@@ -149,29 +156,29 @@ public class TrackingController {
     @PostMapping("/cameras")
     public Map<String,Object> create(@PathVariable UUID job,@RequestBody CameraRequest body,HttpServletRequest request) {
         var source=source(job,body,request);
-        return tx.execute(status -> {
+        try { return tx.execute(status -> {
             var scene=scene(job,owner(request),body==null ? null:body.sceneVersion(),true);
             var fit=calibration(body);
             if(db.queryForObject("SELECT count(*) FROM room_tracking_cameras WHERE job_id=?",Long.class,job)>=16)
                 throw new IllegalArgumentException("A room can have at most 16 tracking cameras.");
             UUID id=UUID.randomUUID(),revision=UUID.randomUUID();uniqueLhc(job,id,source);
-            db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?)",
+            db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?,?)",
                     id,job,body.name().trim(),body.sceneVersion(),revision,body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),
-                    source.source(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision());
+                    source.source(),source.lhcRoomId(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision());
             return view(camera(job,id,false));
-        });
+        }); } catch(org.springframework.dao.DuplicateKeyException e) { throw duplicate(e); }
     }
     @PostMapping("/cameras/{id}")
     public Map<String,Object> update(@PathVariable UUID job,@PathVariable UUID id,@RequestBody CameraRequest body,HttpServletRequest request) {
         var source=source(job,body,request);
-        return tx.execute(status -> {
+        try { return tx.execute(status -> {
             var scene=scene(job,owner(request),body==null ? null:body.sceneVersion(),true);camera(job,id,true);
             var fit=calibration(body);uniqueLhc(job,id,source);
-            db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
+            db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_room_id=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
                     body.name().trim(),body.sceneVersion(),UUID.randomUUID(),body.imageWidth(),body.imageHeight(),encode(body.points()),encode(fit.homography()),fit.fitErrorMeters(),geometry(fit,body,scene),
-                    source.source(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision(),id,job);
+                    source.source(),source.lhcRoomId(),source.lhcCameraId(),source.geometryRevision(),source.ptzStateRevision(),id,job);
             return view(camera(job,id,false));
-        });
+        }); } catch(org.springframework.dao.DuplicateKeyException e) { throw duplicate(e); }
     }
     @DeleteMapping("/cameras/{id}")
     public Map<String,Object> delete(@PathVariable UUID job,@PathVariable UUID id,HttpServletRequest request) {

@@ -37,7 +37,7 @@ class LhcControllerTest {
         db=new JdbcTemplate(source);
         db.execute("CREATE TABLE room_jobs(id uuid PRIMARY KEY,owner text,state text,kind text DEFAULT 'capture')");
         db.execute("CREATE TABLE room_lhc_links(job_id uuid PRIMARY KEY,lhc_room_id text NOT NULL,created_at timestamp DEFAULT now(),updated_at timestamp DEFAULT now())");
-        db.execute("CREATE TABLE room_tracking_cameras(id uuid PRIMARY KEY,job_id uuid,lhc_camera_id text)");
+        db.execute("CREATE TABLE room_tracking_cameras(id uuid PRIMARY KEY,job_id uuid,lhc_room_id text,lhc_camera_id text)");
         db.update("INSERT INTO room_jobs(id,owner,state) VALUES(?,?,'READY')",job,owner);
         tracking=mock(TrackingController.class);alignments=mock(AlignmentController.class);
         when(tracking.scene(eq(job),eq(owner),any(),anyBoolean())).thenReturn(new TrackingController.Scene(3,null,"m/3"));
@@ -50,15 +50,19 @@ class LhcControllerTest {
         ((Logger)LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME)).detachAppender(logs);server.close();
         for(var event:logs.list)assertFalse(event.getFormattedMessage().contains(token),"token logged");
     }
-    MockHttpServletRequest request(String account) { var r=new MockHttpServletRequest();r.setAttribute("roomOwner",account);return r; }
+    /** An administrator (LHC access); {@link #user} for other accounts. */
+    MockHttpServletRequest request(String account) { return user(account,"admin-"+account,Role.ADMIN); }
+    static MockHttpServletRequest user(String account,String username,Role role) {
+        var r=new MockHttpServletRequest();r.setAttribute("roomOwner",account);r.setAttribute("roomAccount",new AuthService.Account(account,username,role,false));return r;
+    }
     void link(String room) { proxy.putLink(job,new LhcController.LinkRequest(room),request(owner)); }
     static ApiErrors.Coded coded(HttpStatus status,String code,org.junit.jupiter.api.function.Executable call) { return LhcClientTest.coded(status,code,call); }
 
     @Test void notConfiguredAnswersLhcNotConfiguredEverywhere() {
         var off=new LhcClient("","",2000);var proxyOff=new LhcController(db,off);var locateOff=new LhcAlignmentController(db,off,alignments,tracking);
-        coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",proxyOff::rooms);
-        coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.cameras("room-1",null));
-        coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.snapshot("room-1","cam-1"));
+        coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.rooms(request(owner)));
+        coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.cameras("room-1",null,request(owner)));
+        coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.snapshot("room-1","cam-1",request(owner)));
         coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.getLink(job,request(owner)));
         coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> proxyOff.putLink(job,new LhcController.LinkRequest("room-1"),request(owner)));
         coded(HttpStatus.NOT_FOUND,"LHC_NOT_CONFIGURED",() -> locateOff.locate(job,new LhcAlignmentController.Request("cam-3","Cam",null,null),request(owner)));
@@ -67,9 +71,9 @@ class LhcControllerTest {
         assertTrue(server.requests().isEmpty());
     }
     @Test void listsAndLinksOnlyForTheOwner() {
-        assertEquals(2,proxy.rooms().path("rooms").size());
-        assertEquals(1,proxy.cameras("room-1","online").path("cameras").size());
-        assertThrows(IllegalArgumentException.class,() -> proxy.cameras("room-1","offline"));
+        assertEquals(2,proxy.rooms(request(owner)).path("rooms").size());
+        assertEquals(1,proxy.cameras("room-1","online",request(owner)).path("cameras").size());
+        assertThrows(IllegalArgumentException.class,() -> proxy.cameras("room-1","offline",request(owner)));
         coded(HttpStatus.NOT_FOUND,"LHC_NOT_LINKED",() -> proxy.getLink(job,request(owner)));
         link("room-2");
         assertEquals("room-2",proxy.getLink(job,request(owner)).get("lhcRoomId"));
@@ -82,21 +86,21 @@ class LhcControllerTest {
         assertNull(proxy.deleteLink(job,request(owner)).get("lhcRoomId"));
     }
     @Test void snapshotProxyPassesTheFrameHeadersAndNoStore() {
-        var response=proxy.snapshot("room-1","cam-1");
+        var response=proxy.snapshot("room-1","cam-1",request(owner));
         assertEquals(HttpStatus.OK,response.getStatusCode());assertEquals("image/jpeg",response.getHeaders().getContentType().toString());
         assertEquals("no-store",response.getHeaders().getCacheControl());
         assertNotNull(response.getHeaders().getFirst("X-Frame-Id"));assertNotNull(response.getHeaders().getFirst("X-Capture-Timestamp"));
         assertEquals("ingest",response.getHeaders().getFirst("X-Timestamp-Source"));assertEquals("mock-g0",response.getHeaders().getFirst("X-Geometry-Revision"));
         assertEquals("mock-p0-0",response.getHeaders().getFirst("X-PTZ-State-Revision"));
         assertFalse(response.getHeaders().toString().contains(token));
-        coded(HttpStatus.CONFLICT,"STREAM_UNSUPPORTED",() -> proxy.createStream("room-1","cam-1",new LhcController.StreamRequest("webrtc")));
+        coded(HttpStatus.CONFLICT,"STREAM_UNSUPPORTED",() -> proxy.createStream("room-1","cam-1",new LhcController.StreamRequest("webrtc"),request(owner)));
     }
     @Test void locatesFromTheNewestOfTwoDistinctFreshFrames() throws Exception {
         link("room-2");
         var out=locator.locate(job,new LhcAlignmentController.Request("cam-3","Door camera",null,null),request(owner));
         var body=ArgumentCaptor.forClass(AlignmentController.Request.class);var frame=ArgumentCaptor.forClass(byte[].class);var lhc=ArgumentCaptor.forClass(AlignmentController.LhcFrame.class);
         verify(alignments).enqueue(eq(job),eq(owner),body.capture(),frame.capture(),lhc.capture());
-        assertEquals(new AlignmentController.LhcFrame("cam-3","mock-g0",null),lhc.getValue());
+        assertEquals(new AlignmentController.LhcFrame("room-2","cam-3","mock-g0",null),lhc.getValue());
         assertEquals("Door camera",body.getValue().name());assertEquals(3,body.getValue().sceneVersion());assertNull(body.getValue().cameraId());
         assertEquals(320,body.getValue().imageWidth());assertEquals(240,body.getValue().imageHeight());
         assertEquals(320,ImageIO.read(new ByteArrayInputStream(frame.getValue())).getWidth());
@@ -148,10 +152,48 @@ class LhcControllerTest {
     }
     @Test void anAlreadySavedLhcCameraIsLocatedAgainInsteadOfDuplicated() {
         link("room-2");UUID saved=UUID.randomUUID();
-        db.update("INSERT INTO room_tracking_cameras(id,job_id,lhc_camera_id) VALUES(?,?,'cam-3')",saved,job);
+        db.update("INSERT INTO room_tracking_cameras(id,job_id,lhc_room_id,lhc_camera_id) VALUES(?,?,'room-2','cam-3')",saved,job);
         locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner));
         var body=ArgumentCaptor.forClass(AlignmentController.Request.class);
         verify(alignments).enqueue(any(),any(),body.capture(),any(),any());assertEquals(saved,body.getValue().cameraId());
+    }
+    @Test void afterRelinkingTheOldRoomsCamerasNoLongerMatch() {
+        link("room-2");UUID old=UUID.randomUUID();
+        // Saved while the room was linked to room-1 (same LHC camera id, different LHC room).
+        db.update("INSERT INTO room_tracking_cameras(id,job_id,lhc_room_id,lhc_camera_id) VALUES(?,?,'room-1','cam-3')",old,job);
+        locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner));
+        var body=ArgumentCaptor.forClass(AlignmentController.Request.class);
+        verify(alignments).enqueue(any(),any(),body.capture(),any(),any());assertNull(body.getValue().cameraId(),"a new camera, not the old room's one");
+        when(tracking.camera(job,old,false)).thenReturn(Map.of("lhc_room_id","room-1","lhc_camera_id","cam-3"));
+        coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",old,null),request(owner)));
+    }
+    @Test void onlyAdministratorsAndAllowedAccountsUseLhc() {
+        var stranger=user(UUID.randomUUID().toString(),"guest",Role.RECONSTRUCTOR);
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> proxy.rooms(stranger));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> proxy.snapshot("room-2","cam-3",stranger));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> proxy.putLink(job,new LhcController.LinkRequest("room-2"),user(owner,"owner",Role.RECONSTRUCTOR)));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),user(owner,"owner",Role.RECONSTRUCTOR)));
+        var disabledAdmin=new MockHttpServletRequest();disabledAdmin.setAttribute("roomOwner",owner);disabledAdmin.setAttribute("roomAccount",new AuthService.Account(owner,"root",Role.ADMIN,true));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> proxy.rooms(disabledAdmin));
+        assertTrue(server.requests().isEmpty());
+        // Allowed non-admin: rooms, then cameras only of an LHC room linked to one of their own rooms.
+        var allowedClient=new LhcClient(server.baseUrl(),dir.resolve("token").toString(),1000," alice ,bob",50,10000,4);var allowedProxy=new LhcController(db,allowedClient);
+        var alice=user(owner,"alice",Role.RECONSTRUCTOR);
+        assertEquals(2,allowedProxy.rooms(alice).path("rooms").size());
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> allowedProxy.cameras("room-2",null,alice));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> allowedProxy.state("room-2","cam-3",alice));
+        allowedProxy.putLink(job,new LhcController.LinkRequest("room-2"),alice);
+        assertEquals(2,allowedProxy.cameras("room-2",null,alice).path("cameras").size());
+        assertEquals("cam-3",allowedProxy.state("room-2","cam-3",alice).path("camera_id").asText());
+        assertEquals(HttpStatus.OK,allowedProxy.snapshot("room-2","cam-3",alice).getStatusCode());
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> allowedProxy.cameras("room-1",null,alice));
+        // Another allowed account does not see alice's link.
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> allowedProxy.cameras("room-2",null,user(UUID.randomUUID().toString(),"bob",Role.SPLAT_UPLOADER)));
+    }
+    @Test void anOverlongLhcRevisionIsAContractErrorNotAServerError() {
+        link("room-2");server.geometry("cam-3","g".repeat(300),320,240);
+        coded(HttpStatus.BAD_GATEWAY,"LHC_CONTRACT_UNSUPPORTED",() -> locator.locate(job,new LhcAlignmentController.Request("cam-3","C",null,null),request(owner)));
+        verify(alignments,never()).enqueue(any(),any(),any(),any(),any());
     }
 
     // Manual floor-point calibration of an LHC camera (LHC deployments have no automatic localizer).
@@ -177,7 +219,7 @@ class LhcControllerTest {
         });
         var view=controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0","mock-p0-0"),request(owner));
         assertEquals("lhc",view.get("source"));assertEquals("cam-1",view.get("lhcCameraId"));assertEquals("mock-g0",view.get("geometryRevision"));assertEquals("mock-p0-0",view.get("ptzStateRevision"));
-        assertTrue(inserts(mockDb).getFirst().containsAll(List.of("lhc","cam-1","mock-g0","mock-p0-0")));
+        assertTrue(inserts(mockDb).getFirst().containsAll(List.of("lhc","room-1","cam-1","mock-g0","mock-p0-0")));
         // A browser webcam keeps working without any LHC field.
         controller.create(job,new TrackingController.CameraRequest("Webcam",3,1280,720,POINTS),request(owner));
         assertEquals(2,inserts(mockDb).size());assertTrue(inserts(mockDb).get(1).contains("browser"));assertFalse(inserts(mockDb).get(1).contains("cam-1"));
@@ -189,7 +231,7 @@ class LhcControllerTest {
         server.ptz("cam-1",true,"mock-p1");
         coded(HttpStatus.CONFLICT,"CAMERA_MOVING",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),request(owner)));
         server.ptz("cam-1",false,"mock-p1");
-        when(mockDb.queryForList(contains("lhc_camera_id=? AND id<>?"),eq(job),eq("cam-1"),any(UUID.class))).thenReturn(List.of(Map.of("id",UUID.randomUUID())));
+        when(mockDb.queryForList(contains("lhc_camera_id=? AND id<>?"),eq(job),eq("room-1"),eq("cam-1"),any(UUID.class))).thenReturn(List.of(Map.of("id",UUID.randomUUID())));
         coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),request(owner)));
         assertThrows(IllegalArgumentException.class,() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,null,null,"mock-g0",null),request(owner)));
         assertThrows(IllegalArgumentException.class,() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"usb","cam-1","mock-g0",null),request(owner)));
@@ -197,6 +239,14 @@ class LhcControllerTest {
         coded(HttpStatus.BAD_REQUEST,"INVALID_LHC_ID",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-0","mock-g0",null),request(owner)));
         when(mockDb.queryForList(contains("FROM room_lhc_links"),eq(job))).thenReturn(List.of());
         coded(HttpStatus.CONFLICT,"LHC_NOT_LINKED",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),request(owner)));
+        assertThrows(IllegalArgumentException.class,() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","g".repeat(257),null),request(owner)));
+        coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),user(owner,"owner",Role.RECONSTRUCTOR)));
         assertTrue(inserts(mockDb).isEmpty());
+    }
+    @Test void aConcurrentSaveOfTheSameLhcCameraIsAConflict() {
+        var mockDb=mock(JdbcTemplate.class);var controller=floorPoints(mockDb,mock(ObjectStorage.class));
+        when(mockDb.update(contains("INSERT INTO room_tracking_cameras"),any(Object[].class)))
+                .thenThrow(new org.springframework.dao.DuplicateKeyException("duplicate key value violates unique constraint \"room_tracking_cameras_lhc\""));
+        coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED",() -> controller.create(job,new TrackingController.CameraRequest("PTZ",3,1280,720,POINTS,"lhc","cam-1","mock-g0",null),request(owner)));
     }
 }

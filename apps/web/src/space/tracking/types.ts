@@ -28,7 +28,7 @@ export type CameraCalibration = {
   homography: number[]; updatedAt: string; fitErrorMeters: number;
   geometry?: CameraGeometry | null;
   /** Where the frames come from; absent on older room services (= browser). LHC cameras keep the LHC id and the revisions their pose was found with. */
-  source?: "browser" | "lhc"; lhcCameraId?: string | null; geometryRevision?: string | null; ptzStateRevision?: string | null;
+  source?: "browser" | "lhc"; lhcRoomId?: string | null; lhcCameraId?: string | null; geometryRevision?: string | null; ptzStateRevision?: string | null;
 };
 export type PoseLandmark = { x: number; y: number; z?: number; visibility?: number; presence?: number };
 export type ImageDetection = { x: number; y: number; width: number; height: number; confidence: number; source?: "object" | "pose" };

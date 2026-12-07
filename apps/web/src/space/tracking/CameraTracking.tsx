@@ -53,6 +53,8 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const lhc = input?.kind === "lhc" ? input : null;
   const locateRef = useRef<() => Promise<void>>(async () => {});
   const videoSource = useRef<VideoSource | null>(null), lhcPaused = useRef(false);
+  /** LHC revisions of the snapshot frozen for floor points; saved with those points (the server checks them against LHC). */
+  const frozenRevisions = useRef<{ geometryRevision: string | null; ptzStateRevision: string | null } | null>(null);
   const [lhcState, setLhcState] = useState<lhcApi.LhcCamera | null>(lhcCamera ?? null), [lhcFrame, setLhcFrame] = useState<LhcFrameInfo | null>(null), [lhcIssue, setLhcIssue] = useState("");
   const [startRevision, setStartRevision] = useState<string | null>(null);
   useEffect(() => { if (lhcCamera) setLhcState(lhcCamera); }, [lhcCamera]);
@@ -108,7 +110,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const alignmentPercent = measuredProgress?.percent != null && Number.isFinite(measuredProgress.percent) ? Math.max(0, Math.min(100, measuredProgress.percent)) : undefined;
   const viewerPositionMessage = alignmentBusy ? `${alignmentStep >= 0 ? `Camera alignment · Step ${alignmentStep + 1} of ${alignmentSteps.length}` : "Camera alignment"} · ${alignmentStageLabel(alignment?.stage || "Sending camera frame")} · ${duration(alignmentElapsed)} elapsed${measuredProgress?.total && measuredProgress.completed !== undefined ? ` · ${measuredProgress.completed}/${measuredProgress.total} ${measuredProgress.unit}${alignmentPercent !== undefined ? ` (${alignmentPercent.toFixed(0)}%)` : ""}` : ""}` : positionMessage;
   const [status, setStatus] = useState("Loading your saved room..."), [error, setError] = useState(""), [roomLoading, setRoomLoading] = useState(true), [collision, setCollision] = useState(false);
-  const ownCameras = saved.filter(camera => lhc ? camera.lhcCameraId === lhc.cameraId : !lhcApi.isLhcCamera(camera));
+  const ownCameras = saved.filter(camera => lhc ? lhcApi.savedFor(camera, lhc.roomId, lhc.cameraId) : !lhcApi.isLhcCamera(camera));
   const savedCamera = ownCameras.find(camera => camera.id === selectedId);
   savedCameraRef.current = savedCamera;
   const stale = lhc && savedCamera && savedCamera.sceneVersion === scene?.version ? lhcApi.staleReason(lhcState, { geometryRevision: savedCamera.geometryRevision ?? startRevision, ptzStateRevision: savedCamera.ptzStateRevision }) : null;
@@ -253,7 +255,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
         await view.load(manifest); if (abort.signal.aborted) return;
         sceneRef.current = manifest; setScene(manifest); setRoomName(job.name); setSaved(configs);
         view.mark(calibrationFromManifest(manifest), "boundary", null, true); view.setTool("review"); view.topView();
-        const current = configs.find(camera => camera.sceneVersion === manifest.version && (lhc ? camera.lhcCameraId === lhc.cameraId : !lhcApi.isLhcCamera(camera)));
+        const current = configs.find(camera => camera.sceneVersion === manifest.version && (lhc ? lhcApi.savedFor(camera, lhc.roomId, lhc.cameraId) : !lhcApi.isLhcCamera(camera)));
         if (current) { setSelectedId(current.id); setName(current.name); changePoints(current.points); setDeviceId(sourceBinding(jobId, current.id) ?? ""); }
         setStatus(lhc ? `Start the LHC camera "${lhc.name}" to see its snapshots, then locate it in this room.` : "Start a fixed camera, then automatically locate it in this room. People are recognized and tracked without manual tags.");
       } catch (e) { if (!abort.signal.aborted && mounted.current) setError(message(e)); }
@@ -366,6 +368,8 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     if (!canvas.width || !canvas.height) { setError("The camera has no current frame. Wait for it to reconnect and try again."); void startPreview(); return; }
     const context = canvas.getContext("2d"); if (!context) { setError("Could not capture a calibration image."); void startPreview(); return; }
     context.drawImage(video.current, 0, 0);
+    const current = videoSource.current;
+    frozenRevisions.current = lhc && current ? { geometryRevision: current.geometryRevision, ptzStateRevision: current.ptzStateRevision } : null;
     setSize({ width: canvas.width, height: canvas.height });
     setFrozen(canvas.toDataURL("image/png")); calibrationMode.current = true; setInvalidCalibration(true); setFixedConfirmed(false); changePoints([]); clearPending();
     renderer.current?.setTool("boundary");
@@ -384,10 +388,12 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const saveCalibration = async () => {
     if (!scene || !size || !fit || !frozen || !name.trim()) return;
     if (!media.current || !video.current || video.current.videoWidth !== size.width || video.current.videoHeight !== size.height) { setError("The video source changed during matching. Take a new frame and match the camera again."); return; }
+    const revisions = frozenRevisions.current;
+    if (lhc && !revisions?.geometryRevision) { setError("This LHC snapshot carries no image geometry revision, so points matched on it cannot be saved. Take a new frame once LHC snapshots arrive with one."); return; }
     const savedCaptureGeneration = captureGeneration.current;
     savingRef.current = true; setSaveBusy(true); setError("");
     try {
-      const camera = await trackingApi.saveCamera(jobId, selectedId, { name: name.trim(), sceneVersion: scene.version, imageWidth: size.width, imageHeight: size.height, points, ...(lhc ? lhcApi.lhcCameraFields(lhc.cameraId, videoSource.current) : {}) }, requestAbort.current.signal);
+      const camera = await trackingApi.saveCamera(jobId, selectedId, { name: name.trim(), sceneVersion: scene.version, imageWidth: size.width, imageHeight: size.height, points, ...(lhc && revisions ? lhcApi.lhcCameraFields(lhc.cameraId, revisions) : {}) }, requestAbort.current.signal);
       if (!mounted.current) return;
       const actualDevice = lhc ? undefined : media.current?.getVideoTracks()[0]?.getSettings().deviceId;
       try { if (actualDevice) localStorage.setItem(bindingKey(jobId, camera.id), actualDevice); } catch { /* Physical camera confirmation remains required. */ }
@@ -673,7 +679,7 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
               : faces.avatars.length ? "None of the opted-in avatars' photos shows a clear face, so nobody can be recognised. Build the avatar from a video that shows the face from the front."
               : "No avatar is opted in to face recognition, so everyone stays anonymous. To be recognised, open Avatar library → Recognise me by face in rooms on your own avatar."}</p>}
             <p className="room-help">With an avatar selected and the camera automatically located, the avatar mirrors the visible body pose (arms, legs, torso, head). Hidden limbs use the walk or idle animation.</p>
-            {savedCamera && <p className="room-help">Saved camera · room version {savedCamera.sceneVersion} · {savedCamera.geometry ? `automatically aligned with ${savedCamera.geometry.inliers} background matches; ${savedCamera.geometry.reprojectionErrorPx.toFixed(1)} px reprojection error` : `manual floor calibration; ${(savedCamera.fitErrorMeters * 100).toFixed(1)} cm reference fit residual (not physical accuracy)`}</p>}
+            {savedCamera && <p className="room-help">Saved camera · room version {savedCamera.sceneVersion} · {savedCamera.geometry?.source === "sfm" ? `automatically aligned with ${savedCamera.geometry.inliers} background matches; ${savedCamera.geometry.reprojectionErrorPx.toFixed(1)} px reprojection error` : `${savedCamera.geometry ? "placed from floor points" : "manual floor calibration"}; ${(savedCamera.fitErrorMeters * 100).toFixed(1)} cm reference fit residual (not physical accuracy)`}</p>}
             {cameraRunning && savedCamera && (!dimensionsMatch || invalidCalibration || savedCamera.sceneVersion !== scene?.version) && <p className="room-notice">The camera source, frame size or room setup changed. Recalibrate before tracking.</p>}
             {cameraRunning && calibrationUsable && <label className="room-tracking-confirm"><input type="checkbox" checked={fixedConfirmed} disabled={tracking || starting || alignmentBusy} onChange={event => {
               const checked = event.target.checked; setFixedConfirmed(checked);

@@ -4,7 +4,8 @@ import { canUploadCapture, currentAccount, expireSession, sessionRevision } from
 
 const base = "/v1/rooms";
 export class RoomServiceError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string, readonly dimension?: string) {
+  /** `body`: the whole JSON error body (e.g. retryable, retryAfterSeconds); `retryAfter`: the Retry-After header, if any. */
+  constructor(message: string, readonly status: number, readonly code?: string, readonly dimension?: string, readonly body: Record<string, unknown> = {}, readonly retryAfter: string | null = null) {
     super(message);
     this.name = "RoomServiceError";
   }
@@ -24,7 +25,8 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   if (!response.ok) {
     if (response.status === 401) expireSession(requestedRevision);
     const data = await response.json().catch(() => ({}));
-    throw new RoomServiceError(data.message || (response.status >= 500 ? "Room service is unavailable. Retry when the service reconnects." : `Room service returned ${response.status}`), response.status, data.code, data.dimension);
+    throw new RoomServiceError(data.message || (response.status >= 500 ? "Room service is unavailable. Retry when the service reconnects." : `Room service returned ${response.status}`), response.status, data.code, data.dimension,
+      data && typeof data === "object" && !Array.isArray(data) ? data : {}, response.headers.get("Retry-After"));
   }
   return response.status === 204 ? undefined as T : response.json();
 }

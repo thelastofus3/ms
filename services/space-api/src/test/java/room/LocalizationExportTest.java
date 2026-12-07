@@ -128,6 +128,21 @@ class LocalizationExportTest {
         var recorded=controller(3,3,SFM.replace("\"inliers\"","\"method\":\"aliked_lightglue_pnp\",\"inlierRatio\":0.4,\"inliers\"")).export(job,camera,request(owner));
         assertEquals("aliked_lightglue_pnp",recorded.get("method"));assertEquals(0.4,((Map<?,?>)recorded.get("quality")).get("inlier_ratio"));
     }
+    @Test void anLhcCameraIsPublishedUnderItsLhcIdsAndIsStaleAfterRelinking() {
+        var export=controller(3,3,SFM);
+        var row=new HashMap<String,Object>(Map.of("id",camera,"scene_version",3,"revision",revision,"image_width",1280,"image_height",720,"updated_at",updated,"geometry",SFM));
+        row.putAll(Map.of("source","lhc","lhc_room_id","room-1","lhc_camera_id","cam-2","geometry_revision","g7","ptz_state_revision","p3"));
+        when(db.queryForList(contains("FROM room_tracking_cameras"),eq(camera),eq(job))).thenReturn(List.of(row));
+        when(db.queryForList(contains("FROM room_lhc_links"),eq(job))).thenReturn(List.of(Map.of("lhc_room_id","room-1")));
+        var linked=export.export(job,camera,request(owner));
+        assertEquals("room-1",linked.get("room_id"));assertEquals("cam-2",linked.get("camera_id"));assertEquals("g7",linked.get("geometry_revision"));
+        assertEquals("p3",linked.get("ptz_state_revision"));assertEquals("localized",linked.get("status"));
+        when(db.queryForList(contains("FROM room_lhc_links"),eq(job))).thenReturn(List.of(Map.of("lhc_room_id","room-2")));
+        var relinked=export.export(job,camera,request(owner));
+        assertEquals("room-1",relinked.get("room_id"));assertEquals("stale",relinked.get("status"));assertNull(relinked.get("T_world_from_camera"));
+        when(db.queryForList(contains("FROM room_lhc_links"),eq(job))).thenReturn(List.of());
+        assertEquals("stale",export.export(job,camera,request(owner)).get("status"));
+    }
     @Test void staleOrUnlocalizedCamerasPublishNoPose() {
         var stale=controller(4,3,SFM).export(job,camera,request(owner));
         assertEquals("stale",stale.get("status"));assertNull(stale.get("T_world_from_camera"));assertEquals(job+":v3",stale.get("scene_revision"));

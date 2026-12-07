@@ -11,6 +11,7 @@ import java.nio.file.*;
 import java.nio.file.attribute.FileTime;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class LhcClientTest {
@@ -90,14 +91,15 @@ class LhcClientTest {
         assertEquals(2,server.requests().size(),"the token file is read again once after a 401");
     }
     @Test void aReplacedTokenFileIsPickedUpWithoutRestart() throws Exception {
-        client.rooms();
+        // state() is never answered from the cache, so every call reaches LHC.
+        client.state("room-2","cam-3");
         server.revoke(token);String next=server.demoToken();
         Files.writeString(tokenFile,next);Files.setLastModifiedTime(tokenFile,FileTime.from(Instant.now().plusSeconds(5)));
-        assertEquals(1,client.rooms().path("schema_version").asInt());
+        assertEquals(1,client.state("room-2","cam-3").path("schema_version").asInt());
         // Same timestamp and length: the 401 makes the client re-read the file.
         server.revoke(next);String third=server.demoToken();var time=Files.getLastModifiedTime(tokenFile);
         Files.writeString(tokenFile,third);Files.setLastModifiedTime(tokenFile,time);
-        assertEquals(1,client.rooms().path("schema_version").asInt());
+        assertEquals(1,client.state("room-2","cam-3").path("schema_version").asInt());
         for(var event:logs.list)assertFalse(event.getFormattedMessage().contains(next) || event.getFormattedMessage().contains(third));
     }
     @Test void aMissingTokenFileIsReportedWithoutItsContent() throws Exception {
@@ -108,6 +110,58 @@ class LhcClientTest {
         coded(HttpStatus.BAD_GATEWAY,"LHC_TOKEN_UNAVAILABLE",() -> client.rooms());
         assertTrue(server.requests().isEmpty());
         assertFalse(logs.list.isEmpty());
+    }
+
+    @Test void listAndStateAnswersAreCachedBrieflyPerPath() throws Exception {
+        client.rooms();client.rooms();client.cameras("room-1",false);client.cameras("room-1",true);client.state("room-1","cam-1",false);client.state("room-1","cam-1",false);
+        assertEquals(4,server.requests().size(),"rooms once, both camera filters, state once");
+        client.state("room-1","cam-1");
+        assertEquals(5,server.requests().size(),"localization reads state uncached");
+        Thread.sleep(LhcClient.CACHE_MS+100);client.rooms();
+        assertEquals(6,server.requests().size());
+    }
+    @Test void allLhcCallsShareOneTokenBucket() {
+        var limited=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,"",3,10000,4);
+        for(int i=0;i<3;i++)limited.state("room-2","cam-3");
+        var rate=coded(HttpStatus.TOO_MANY_REQUESTS,"RATE_LIMITED",() -> limited.state("room-2","cam-3"));
+        assertTrue(rate.retryable);assertEquals("4",rate.getHeaders().getFirst("Retry-After"));
+        assertEquals(3,server.requests().size(),"the refused call never reached LHC");
+        @SuppressWarnings("unchecked") var body=(Map<String,Object>)new ApiErrors().coded(rate).getBody();
+        assertEquals(4L,body.get("retryAfterSeconds"));assertEquals("RATE_LIMITED",body.get("code"));
+    }
+    @Test void slowLhcAnswersAreCutAtTheDeadline() {
+        server.responseDelay(Duration.ofSeconds(8));
+        long start=System.nanoTime();
+        var slow=coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_UNAVAILABLE",() -> client.state("room-2","cam-3"));
+        assertTrue(slow.retryable);assertTrue(Duration.ofNanos(System.nanoTime()-start).toMillis()<LhcClient.DEADLINE_MS+1000);
+    }
+    @Test void concurrentCallsAreCappedAndBusyCallsAnswerRetryable() throws Exception {
+        var single=new LhcClient(server.baseUrl(),tokenFile.toString(),2000,"",50,10000,1);
+        server.responseDelay(Duration.ofMillis(2500));
+        var first=CompletableFuture.runAsync(() -> single.state("room-2","cam-3"));
+        Thread.sleep(200);
+        var busy=coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_BUSY",() -> single.state("room-1","cam-1"));
+        assertTrue(busy.retryable);assertEquals("1",busy.getHeaders().getFirst("Retry-After"));
+        first.get(10,TimeUnit.SECONDS);
+    }
+    @Test void aCameraBeingFetchedServesItsLastFrameOrBusy() throws Exception {
+        server.responseDelay(Duration.ofMillis(2500));
+        var first=CompletableFuture.supplyAsync(() -> client.snapshot("room-2","cam-3",false));
+        Thread.sleep(200);
+        long start=System.nanoTime();
+        coded(HttpStatus.SERVICE_UNAVAILABLE,"LHC_BUSY",() -> client.snapshot("room-2","cam-3",false));
+        assertTrue(Duration.ofNanos(System.nanoTime()-start).toMillis()<2300,"waits about 1.5 s, not for the whole fetch");
+        var frame=first.get(10,TimeUnit.SECONDS);
+        Thread.sleep(LhcClient.SNAPSHOT_SPACING_MS);
+        var second=CompletableFuture.supplyAsync(() -> client.snapshot("room-2","cam-3",false));
+        Thread.sleep(200);
+        assertSame(frame,client.snapshot("room-2","cam-3",false),"while the next fetch runs, the last frame is served");
+        assertNotSame(frame,second.get(10,TimeUnit.SECONDS));
+    }
+    @Test void aFailedSnapshotIsRepeatedWithinTheSpacingWindowWithoutAskingLhc() {
+        var first=coded(HttpStatus.SERVICE_UNAVAILABLE,"SOURCE_TIMEOUT",() -> client.snapshot("room-2","cam-4",false));
+        assertSame(first,coded(HttpStatus.SERVICE_UNAVAILABLE,"SOURCE_TIMEOUT",() -> client.snapshot("room-2","cam-4",false)));
+        assertEquals(1,server.requests().size());
     }
 
     Path write(String name,String value) {

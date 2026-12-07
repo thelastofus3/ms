@@ -48,7 +48,7 @@ class AlignmentQuotaTest {
                 "name text,scene_version int,image_width int,image_height int,frame_key text,manifest_key text,state text DEFAULT 'QUEUED',"+
                 "stage text DEFAULT 'queued',error text,progress text,result text,lease_token uuid,lease_until timestamp with time zone,"+
                 "frame_deleted_at timestamp,created_at timestamp DEFAULT now(),updated_at timestamp DEFAULT now(),applied_camera_id uuid,"+
-                "error_code text,timings text DEFAULT '{}',diagnostics text,frame_id text,source text DEFAULT 'browser',lhc_camera_id text,geometry_revision text,ptz_state_revision text)");
+                "error_code text,timings text DEFAULT '{}',diagnostics text,frame_id text,source text DEFAULT 'browser',lhc_room_id text,lhc_camera_id text,geometry_revision text,ptz_state_revision text)");
         db.update("INSERT INTO room_jobs(id,owner,state) VALUES(?,?,'READY')",job,owner);
         var manager=new DataSourceTransactionManager(source) {
             @Override protected void doCommit(DefaultTransactionStatus status) {

@@ -69,7 +69,7 @@ public class AlignmentController {
         var created=((Timestamp)row.get("created_at")).toInstant();result.put("createdAt",created.toString());
         result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());result.put("deadlineAt",created.plusSeconds(600).toString());
         result.put("frameId",row.get("frame_id"));
-        result.put("source",row.getOrDefault("source","browser"));result.put("lhcCameraId",row.get("lhc_camera_id"));
+        result.put("source",row.getOrDefault("source","browser"));result.put("lhcRoomId",row.get("lhc_room_id"));result.put("lhcCameraId",row.get("lhc_camera_id"));
         result.put("geometryRevision",row.get("geometry_revision"));result.put("ptzStateRevision",row.get("ptz_state_revision"));
         try {
             JsonNode progress=row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString());
@@ -157,7 +157,7 @@ public class AlignmentController {
         finally { reader.dispose(); }
     }
     /** Where an alignment frame came from: null = uploaded by the browser; otherwise an LHC camera with the revisions its frames carried. */
-    record LhcFrame(String cameraId,String geometryRevision,String ptzStateRevision) {}
+    record LhcFrame(String roomId,String cameraId,String geometryRevision,String ptzStateRevision) {}
     @PostMapping
     public Map<String,Object> create(@PathVariable UUID job,@RequestBody Request body,HttpServletRequest request) {
         ownedJob(job,owner(request),false);
@@ -183,9 +183,9 @@ public class AlignmentController {
                     throw new IllegalArgumentException("A room can have at most 16 tracking cameras.");
                 written[0]=true;storage.writeJpeg(key,frame);
                 writeSucceeded[0]=true;
-                db.update("INSERT INTO room_camera_alignments(id,job_id,camera_id,camera_revision,name,scene_version,image_width,image_height,frame_key,manifest_key,frame_id,source,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                db.update("INSERT INTO room_camera_alignments(id,job_id,camera_id,camera_revision,name,scene_version,image_width,image_height,frame_key,manifest_key,frame_id,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         id,job,body.cameraId(),revision,body.name().trim(),body.sceneVersion(),body.imageWidth(),body.imageHeight(),key,scene.manifestKey(),body.frameId(),
-                        lhc==null ? "browser":"lhc",lhc==null ? null:lhc.cameraId(),lhc==null ? null:lhc.geometryRevision(),lhc==null ? null:lhc.ptzStateRevision());
+                        lhc==null ? "browser":"lhc",lhc==null ? null:lhc.roomId(),lhc==null ? null:lhc.cameraId(),lhc==null ? null:lhc.geometryRevision(),lhc==null ? null:lhc.ptzStateRevision());
                 return view(alignment(job,id,false));
             });
         } catch(RuntimeException e) {
@@ -220,15 +220,16 @@ public class AlignmentController {
     @PostMapping("/{id}/apply")
     public Map<String,Object> apply(@PathVariable UUID job,@PathVariable UUID id,HttpServletRequest request) {
         ownedJob(job,owner(request),false);expire(job);cleanupFrames(job);
-        var applied=tx.execute(status -> {
+        Map<String,Object> applied;
+        try { applied=tx.execute(status -> {
             ownedJob(job,owner(request),true);var row=alignment(job,id,true);
             int version=((Number)row.get("scene_version")).intValue();var scene=tracking.scene(job,owner(request),version,false);
             if("APPLIED".equals(row.get("state")))return tracking.view(tracking.camera(job,(UUID)row.get("applied_camera_id"),false));
             if(!"READY".equals(row.get("state")))throw conflict("Wait for a successful camera alignment before applying it.");
             if(((Timestamp)row.get("created_at")).getTime()<=System.currentTimeMillis()-600000)throw conflict("Camera alignment expired. Align automatically again.");
-            UUID camera=(UUID)row.get("camera_id");String lhcCamera=(String)row.get("lhc_camera_id");
+            UUID camera=(UUID)row.get("camera_id");String lhcRoom=(String)row.get("lhc_room_id"),lhcCamera=(String)row.get("lhc_camera_id");
             // An LHC camera saved meanwhile (floor points or another alignment) is updated instead of duplicated.
-            if(camera==null && lhcCamera!=null)camera=db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_camera_id=? FOR UPDATE",job,lhcCamera)
+            if(camera==null && lhcCamera!=null)camera=db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_room_id=? AND lhc_camera_id=? FOR UPDATE",job,lhcRoom,lhcCamera)
                     .stream().findFirst().map(r -> (UUID)r.get("id")).orElse(null);
             if(camera!=null && row.get("camera_id")!=null) {
                 var current=tracking.camera(job,camera,true);
@@ -242,15 +243,15 @@ public class AlignmentController {
             var fitted=AlignmentGeometry.validate(result,width,height,scene.navigation());UUID revision=UUID.randomUUID();
             if(camera==null) {
                 camera=UUID.randomUUID();
-                db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?)",
+                db.update("INSERT INTO room_tracking_cameras(id,job_id,name,scene_version,revision,image_width,image_height,points,homography,fit_error_meters,geometry,source,lhc_room_id,lhc_camera_id,geometry_revision,ptz_state_revision) VALUES(?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,?::jsonb,?,?,?,?,?)",
                         camera,job,row.get("name"),version,revision,width,height,encode(fitted.points()),encode(fitted.homography()),fitted.fitErrorMeters(),encode(fitted.geometry()),
-                        row.getOrDefault("source","browser"),lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"));
-            } else db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
+                        row.getOrDefault("source","browser"),lhcRoom,lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"));
+            } else db.update("UPDATE room_tracking_cameras SET name=?,scene_version=?,revision=?,image_width=?,image_height=?,points=?::jsonb,homography=?::jsonb,fit_error_meters=?,geometry=?::jsonb,source=?,lhc_room_id=?,lhc_camera_id=?,geometry_revision=?,ptz_state_revision=?,active_stream=NULL,last_sequence=-1,last_captured_at=NULL,snapshot='[]',snapshot_at=NULL,updated_at=now() WHERE id=? AND job_id=?",
                     row.get("name"),version,revision,width,height,encode(fitted.points()),encode(fitted.homography()),fitted.fitErrorMeters(),encode(fitted.geometry()),
-                    row.getOrDefault("source","browser"),lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"),camera,job);
+                    row.getOrDefault("source","browser"),lhcRoom,lhcCamera,row.get("geometry_revision"),row.get("ptz_state_revision"),camera,job);
             db.update("UPDATE room_camera_alignments SET state='APPLIED',stage='applied',applied_camera_id=?,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=? AND job_id=?",camera,id,job);
             return tracking.view(tracking.camera(job,camera,false));
-        });
+        }); } catch(org.springframework.dao.DuplicateKeyException e) { throw TrackingController.duplicate(e); }
         cleanupFrames(job);return applied;
     }
 }

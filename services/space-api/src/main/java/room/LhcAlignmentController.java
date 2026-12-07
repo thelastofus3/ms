@@ -38,7 +38,7 @@ public class LhcAlignmentController {
     /** PTZ state revision of a PTZ camera proven still by measured telemetry; null for a fixed camera. Unknown or commanded never counts. */
     static String still(JsonNode state) {
         if(!"ptz".equals(state.path("kind").asText()))return null;
-        var ptz=state.path("ptz");String revision=text(ptz.path("state_revision"));
+        var ptz=state.path("ptz");String revision=LhcClient.revision(ptz.path("state_revision"));
         if(!ptz.path("moving").isBoolean() || !"measured".equals(ptz.path("source").asText()) || revision==null)
             throw moving("PTZ state unknown; verification required. The LHC camera must report measured pan/tilt/zoom telemetry.");
         if(ptz.path("moving").asBoolean())throw moving("The PTZ camera is moving. Locate it once it has stopped.");
@@ -54,14 +54,14 @@ public class LhcAlignmentController {
         String status=first.path("status").asText();
         if("offline".equals(status) || "unknown".equals(status))throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera is offline. Retry when it is online.",true);
         if(!first.path("capabilities").path("snapshot").asBoolean(false))throw new ApiErrors.Coded(HttpStatus.CONFLICT,"SNAPSHOT_UNSUPPORTED","This LHC camera does not offer snapshots.",false);
-        String geometry=text(first.path("video").path("geometry_revision"));
+        String geometry=LhcClient.revision(first.path("video").path("geometry_revision"));
         // No current geometry = no frames: one snapshot surfaces LHC's own reason (SOURCE_TIMEOUT, FRAME_STALE, CAMERA_OFFLINE).
         if(geometry==null)lhc.snapshot(room,camera,true);
         if(geometry==null)throw new ApiErrors.Coded(HttpStatus.SERVICE_UNAVAILABLE,"CAMERA_OFFLINE","The LHC camera has no current image geometry (no frames).",true);
         String ptz=still(first);
         var snapshots=List.of(lhc.snapshot(room,camera,true),lhc.snapshot(room,camera,true));
         var last=lhc.state(room,camera);
-        if(!Objects.equals(geometry,text(last.path("video").path("geometry_revision"))))throw moving("The LHC camera's image geometry changed while it was being located.");
+        if(!Objects.equals(geometry,LhcClient.revision(last.path("video").path("geometry_revision"))))throw moving("The LHC camera's image geometry changed while it was being located.");
         if(!Objects.equals(ptz,still(last)))throw moving("The PTZ camera moved while it was being located.");
         var frames=new ArrayList<Map<String,Object>>();
         for(var s:snapshots) {
@@ -100,7 +100,7 @@ public class LhcAlignmentController {
 
     @PostMapping("/v1/rooms/jobs/{job}/tracking/alignments/lhc")
     public Map<String,Object> locate(@PathVariable UUID job,@RequestBody Request body,HttpServletRequest request) {
-        lhc.requireConfigured();String owner=(String)request.getAttribute("roomOwner");
+        lhc.requireAccount(request);String owner=(String)request.getAttribute("roomOwner");
         if(body==null)throw new IllegalArgumentException("Supply the LHC camera id and a camera name.");
         String camera=LhcClient.camera(body.lhcCameraId());
         String name=body.name()==null ? camera:body.name().trim();
@@ -110,11 +110,12 @@ public class LhcAlignmentController {
         if("splat".equals(db.queryForObject("SELECT kind FROM room_jobs WHERE id=?",String.class,job)))
             throw new ApiErrors.Coded(HttpStatus.CONFLICT,"MAP_UNAVAILABLE","This room was imported as a PLY file, so the camera cannot be located automatically. Match four floor points instead.",false);
         UUID cameraId=body.cameraId();
-        var saved=db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_camera_id=?",job,camera).stream().map(r -> (UUID)r.get("id")).findFirst();
+        // A saved LHC camera is (LHC room, LHC camera): one of a previously linked LHC room is another camera.
+        var saved=db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_room_id=? AND lhc_camera_id=?",job,room,camera).stream().map(r -> (UUID)r.get("id")).findFirst();
         if(cameraId==null)cameraId=saved.orElse(null);
         else {
-            String linked=(String)tracking.camera(job,cameraId,false).get("lhc_camera_id");
-            if(linked!=null && !linked.equals(camera) || linked==null && saved.isPresent() && !saved.get().equals(cameraId))
+            var row=tracking.camera(job,cameraId,false);String linked=(String)row.get("lhc_camera_id");
+            if(linked!=null && !(linked.equals(camera) && room.equals(row.get("lhc_room_id"))) || linked==null && saved.isPresent() && !saved.get().equals(cameraId))
                 throw new ApiErrors.Coded(HttpStatus.CONFLICT,"LHC_CAMERA_SAVED","This LHC camera is saved as another camera of this room. Locate that camera instead.",false);
         }
         var confirmed=confirm(room,camera);
@@ -123,7 +124,7 @@ public class LhcAlignmentController {
         if(frameId.length()>128)frameId=frameId.substring(frameId.length()-128);
         var alignment=new AlignmentController.Request(name,cameraId,scene.version(),(Integer)fitted[1],(Integer)fitted[2],
                 "data:image/jpeg;base64,"+Base64.getEncoder().encodeToString((byte[])fitted[0]),frameId);
-        var view=alignments.enqueue(job,owner,alignment,AlignmentController.jpeg(alignment),new AlignmentController.LhcFrame(camera,confirmed.geometryRevision(),confirmed.ptzStateRevision()));
+        var view=alignments.enqueue(job,owner,alignment,AlignmentController.jpeg(alignment),new AlignmentController.LhcFrame(room,camera,confirmed.geometryRevision(),confirmed.ptzStateRevision()));
         var lhcInfo=new LinkedHashMap<String,Object>();lhcInfo.put("roomId",room);lhcInfo.put("cameraId",camera);lhcInfo.put("geometryRevision",confirmed.geometryRevision());
         lhcInfo.put("ptzStateRevision",confirmed.ptzStateRevision());lhcInfo.put("frames",confirmed.frames());
         var out=new LinkedHashMap<>(view);out.put("lhc",lhcInfo);

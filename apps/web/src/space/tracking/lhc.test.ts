@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cameras, lhcError, locate, parseCamera, parseCameras, parseRooms, retryDelay, rooms, selectable, snapshot, staleReason, TOKEN_REJECTED, LhcError } from "./lhc";
+import { cameras, lhcError, linkedRoom, locate, parseCamera, parseCameras, parseRooms, retryDelay, rooms, savedFor, selectable, snapshot, SNAPSHOT_SPACING_MS, staleReason, TOKEN_REJECTED, LhcError } from "./lhc";
 
 // Shaped like contracts/lhc/openapi-v1.yaml (Camera schema).
 const camera = (overrides: Record<string, unknown> = {}) => ({
@@ -41,6 +41,21 @@ describe("LHC payloads", () => {
     expect(staleReason(parseCamera(camera({ video: { width: 1, height: 1, fps: null, geometry_revision: null } })), { geometryRevision: "g1" })).toBeNull();
     expect(staleReason(base, null)).toBeNull();
   });
+  it("treats PTZ telemetry that cannot prove a still camera as stale", () => {
+    const ptz = (overrides: Record<string, unknown>) => parseCamera(camera({ ptz: { ...camera().ptz, ...overrides } }));
+    expect(staleReason(ptz({ moving: null, source: "unknown", state_revision: null }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
+    expect(staleReason(ptz({ source: "commanded" }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
+    expect(staleReason(ptz({ state_revision: null }), { geometryRevision: "g1", ptzStateRevision: "p1" })).toMatch(/PTZ state unknown/);
+    expect(staleReason(ptz({}), { geometryRevision: "g1", ptzStateRevision: "p1" })).toBeNull();
+    // A fixed camera has no PTZ telemetry to prove.
+    expect(staleReason(parseCamera(camera({ kind: "fixed", ptz: { moving: null, source: "unknown", state_revision: null } })), { geometryRevision: "g1" })).toBeNull();
+  });
+  it("matches saved cameras by LHC room and camera", () => {
+    const saved = { id: "s", name: "Door", sceneVersion: 1, revision: "r", imageWidth: 320, imageHeight: 240, points: [], homography: [], updatedAt: "", fitErrorMeters: 0, source: "lhc" as const, lhcRoomId: "room-1", lhcCameraId: "cam-1" };
+    expect(savedFor(saved, "room-1", "cam-1")).toBe(true);
+    expect(savedFor(saved, "room-2", "cam-1")).toBe(false);
+    expect(savedFor(saved, "room-1", "cam-2")).toBe(false);
+  });
 });
 
 describe("LHC errors", () => {
@@ -50,9 +65,32 @@ describe("LHC errors", () => {
     expect(lhcError(504, { code: "SOURCE_TIMEOUT" })).toMatchObject({ kind: "unavailable", message: "LHC source timeout, retrying." });
     expect(lhcError(503, { code: "FRAME_STALE" }).kind).toBe("stale");
     expect(lhcError(429, {}).kind).toBe("rate_limited");
-    expect(lhcError(502, { message: "Bad gateway" }).message).toBe(TOKEN_REJECTED);
-    expect(lhcError(502, { message: "LHC contract version unsupported" }).message).toMatch(/contract/);
     expect(lhcError(400, { message: "Bad id" })).toMatchObject({ kind: "other", message: "Bad id", retryable: false });
+  });
+  it("maps by code first, then by the retryable flag", () => {
+    expect(lhcError(502, { code: "LHC_UNAUTHORIZED" })).toMatchObject({ kind: "token", message: TOKEN_REJECTED });
+    expect(lhcError(502, { code: "LHC_TOKEN_UNAVAILABLE", retryable: true })).toMatchObject({ kind: "token", message: TOKEN_REJECTED });
+    expect(lhcError(502, { code: "LHC_UNAVAILABLE", retryable: true })).toMatchObject({ kind: "unavailable", retryable: true });
+    expect(lhcError(503, { code: "LHC_BUSY", retryable: true })).toMatchObject({ kind: "unavailable" });
+    expect(lhcError(502, { code: "LHC_FORBIDDEN" })).toMatchObject({ kind: "other", message: "LHC token lacks permission for this camera.", retryable: false });
+    expect(lhcError(502, { code: "INVALID_FRAME", message: "internal detail" })).toMatchObject({ kind: "other", retryable: false });
+    expect(lhcError(400, { code: "LHC_REQUEST_REJECTED" }).message).not.toMatch(/internal/);
+    expect(lhcError(502, { code: "LHC_CONTRACT_UNSUPPORTED", message: "LHC contract version unsupported." }).message).toMatch(/contract/);
+    // Unknown codes: the server's retryable flag decides; a plain 502 is not a token problem.
+    expect(lhcError(502, { code: "SOMETHING_NEW", message: "Busy", retryable: true })).toMatchObject({ kind: "unavailable", retryable: true });
+    expect(lhcError(502, { message: "Bad gateway" })).toMatchObject({ kind: "other", message: "Bad gateway" });
+    expect(lhcError(403, { code: "LHC_FORBIDDEN_ACCOUNT", message: "Admins only" })).toMatchObject({ kind: "forbidden_account", hidesSource: true });
+    expect(lhcError(404, { code: "LHC_NOT_CONFIGURED" }).hidesSource).toBe(true);
+    expect(lhcError(404, { message: "Not Found" }).hidesSource).toBe(true);
+    expect(lhcError(404, { code: "NOT_FOUND" }).hidesSource).toBe(false);
+    expect(lhcError(502, { code: "LHC_UNAUTHORIZED" }).hidesSource).toBe(false);
+    expect(lhcError(200, "not json").hidesSource).toBe(false);
+  });
+  it("honours the server's Retry-After", () => {
+    expect(retryDelay(lhcError(429, { code: "RATE_LIMITED", retryAfterSeconds: 4 }), 1)).toBe(4000);
+    expect(retryDelay(lhcError(429, { code: "RATE_LIMITED" }, "7"), 1)).toBe(7000);
+    expect(retryDelay(lhcError(429, { code: "RATE_LIMITED", retryAfterSeconds: 4 }), 2)).toBe(10000);
+    expect(retryDelay(lhcError(503, { code: "LHC_BUSY", retryAfterSeconds: 3 }), 1)).toBe(3000);
   });
   it("waits at least 1 s after 429 and 10 s when it repeats", () => {
     const limited = lhcError(429, {});
@@ -83,6 +121,34 @@ describe("LHC requests through the room API", () => {
     const urls = fetchMock.mock.calls.map(call => String(call[0]));
     expect(urls).toEqual(["/v1/rooms/lhc/rooms", "/v1/rooms/lhc/rooms/room-1/cameras?status=online", "/v1/rooms/lhc/rooms/room-1/cameras/cam-1/snapshot", "/v1/rooms/jobs/job%201/tracking/alignments/lhc"]);
     expect(JSON.parse(String(fetchMock.mock.calls[3][1]?.body))).toEqual({ lhcCameraId: "cam-1", name: "Door" });
+  });
+  it("reads the link: null only when not linked, other failures are errors", async () => {
+    let answer = json({ message: "Not linked", code: "LHC_NOT_LINKED" }, 404);
+    vi.stubGlobal("fetch", vi.fn(async () => answer.clone()));
+    expect(await linkedRoom("job-1")).toBeNull();
+    answer = json({ jobId: "job-1", lhcRoomId: "room-2", linkedAt: "2026-12-07T10:00:00Z" });
+    expect(await linkedRoom("job-1")).toBe("room-2");
+    answer = json({ message: "Admins only", code: "LHC_FORBIDDEN_ACCOUNT" }, 403);
+    await expect(linkedRoom("job-1")).rejects.toMatchObject({ kind: "forbidden_account" });
+    answer = json({ message: "Room service or storage is unavailable." }, 503);
+    await expect(linkedRoom("job-1")).rejects.toBeInstanceOf(LhcError);
+  });
+  it("waits the spacing after the previous snapshot of a camera ended, and reads Retry-After of a refused one", async () => {
+    vi.useFakeTimers();
+    try {
+      const started: number[] = [];
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        started.push(Date.now());
+        await new Promise(resolve => setTimeout(resolve, 400));
+        return started.length === 2 ? json({ message: "Too many", code: "RATE_LIMITED", retryable: true }, 429, { "Retry-After": "3" }) : new Response(new Blob([new Uint8Array([255, 216])]));
+      }));
+      const first = snapshot("room-9", "cam-9");
+      await vi.advanceTimersByTimeAsync(400); await first;
+      const second = snapshot("room-9", "cam-9").catch(error => error);
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_SPACING_MS + 400);
+      expect(started[1] - started[0]).toBeGreaterThanOrEqual(400 + SNAPSHOT_SPACING_MS);
+      expect(await second).toMatchObject({ kind: "rate_limited", retryAfterMs: 3000 });
+    } finally { vi.useRealTimers(); }
   });
   it("turns proxied failures into LHC errors", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).endsWith("/snapshot") ? json({ message: "Camera offline", code: "CAMERA_OFFLINE", retryable: true }, 503) : json({ message: "LHC is not configured", code: "LHC_NOT_CONFIGURED" }, 404)));

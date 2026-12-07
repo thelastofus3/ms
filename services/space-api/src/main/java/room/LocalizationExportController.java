@@ -41,17 +41,18 @@ public class LocalizationExportController {
         if(geometry!=null && geometry.path("localizedAt").isTextual())
             try { localized=Instant.parse(geometry.path("localizedAt").asText()); } catch(java.time.format.DateTimeParseException ignored) { /* Keep the row time. */ }
         int cameraVersion=((Number)camera.get("scene_version")).intValue();
-        // A camera saved from an LHC camera of the room's linked LHC room is published under the LHC ids and that camera's revisions.
+        // A camera saved from an LHC camera is published under its LHC ids and revisions. Located for another LHC room than the one linked
+        // now (relinked), its pose no longer applies: stale.
         String roomId="local:"+job,cameraId="local:"+id,geometryRevision=camera.get("image_width")+"x"+camera.get("image_height"),ptz=null;
+        int latest=scene==null ? -1:scene.version();
         if(camera.get("lhc_camera_id")!=null) {
+            roomId=(String)camera.get("lhc_room_id");cameraId=(String)camera.get("lhc_camera_id");
+            if(camera.get("geometry_revision")!=null)geometryRevision=(String)camera.get("geometry_revision");
+            ptz=(String)camera.get("ptz_state_revision");
             var link=db.queryForList("SELECT lhc_room_id FROM room_lhc_links WHERE job_id=?",job);
-            if(!link.isEmpty()) {
-                roomId=(String)link.getFirst().get("lhc_room_id");cameraId=(String)camera.get("lhc_camera_id");
-                if(camera.get("geometry_revision")!=null)geometryRevision=(String)camera.get("geometry_revision");
-                ptz=(String)camera.get("ptz_state_revision");
-            }
+            if(link.isEmpty() || !Objects.equals(roomId,link.getFirst().get("lhc_room_id")))latest=-1;
         }
-        return LocalizationExport.result(roomId,cameraId,job,cameraVersion,scene==null ? -1:scene.version(),
+        return LocalizationExport.result(roomId,cameraId,job,cameraVersion,latest,
                 geometryRevision,ptz,(UUID)camera.get("revision"),geometry,scene==null ? 0:scene.navigation().floorY(),frame,localized);
     }
 }

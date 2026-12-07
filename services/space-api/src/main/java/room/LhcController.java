@@ -12,7 +12,8 @@ import java.util.*;
 /**
  * Server-side proxy of the LHC Digital Twin API (the token must never reach the browser) and the link of a room job to an LHC room.
  * Proxy bodies are the LHC contract JSON unchanged (snake_case, schema_version 1); failures are {message,code,retryable}. Every
- * endpoint answers 404 LHC_NOT_CONFIGURED while the server has no LHC base URL/token file. Login is enforced by the JWT filter.
+ * endpoint answers 404 LHC_NOT_CONFIGURED while the server has no LHC base URL/token file. Login is enforced by the JWT filter; LHC access
+ * (admin or room.lhc.accounts) by {@link LhcClient#requireAccount}.
  */
 @RestController
 public class LhcController {
@@ -40,21 +41,32 @@ public class LhcController {
         return out;
     }
 
+    /**
+     * LHC access of this account for one LHC room: administrators see every room the server's token sees; allowed non-admin accounts
+     * ({@code room.lhc.accounts}) only LHC rooms linked to one of their own room jobs.
+     */
+    private String room(String room,HttpServletRequest request) {
+        lhc.requireAccount(request);LhcClient.room(room);
+        if(!LhcClient.admin(request) && db.queryForList("SELECT 1 FROM room_lhc_links l JOIN room_jobs j ON j.id=l.job_id WHERE l.lhc_room_id=? AND j.owner=?",room,request.getAttribute("roomOwner")).isEmpty())
+            throw new ApiErrors.Coded(HttpStatus.FORBIDDEN,"LHC_FORBIDDEN_ACCOUNT","Link one of your rooms to this LHC room first.",false);
+        return room;
+    }
+
     @GetMapping("/v1/rooms/lhc/rooms")
-    public JsonNode rooms() { return lhc.rooms(); }
+    public JsonNode rooms(HttpServletRequest request) { lhc.requireAccount(request);return lhc.rooms(); }
     @GetMapping("/v1/rooms/lhc/rooms/{room}/cameras")
-    public JsonNode cameras(@PathVariable String room,@RequestParam(required=false) String status) {
-        lhc.requireConfigured();
+    public JsonNode cameras(@PathVariable String room,@RequestParam(required=false) String status,HttpServletRequest request) {
+        room(room,request);
         if(status!=null && !status.equals("online"))throw new IllegalArgumentException("The only camera filter is status=online.");
         return lhc.cameras(room,status!=null);
     }
     @GetMapping("/v1/rooms/lhc/rooms/{room}/cameras/{camera}")
-    public JsonNode camera(@PathVariable String room,@PathVariable String camera) { return lhc.camera(room,camera); }
+    public JsonNode camera(@PathVariable String room,@PathVariable String camera,HttpServletRequest request) { return lhc.camera(room(room,request),camera); }
     @GetMapping("/v1/rooms/lhc/rooms/{room}/cameras/{camera}/state")
-    public JsonNode state(@PathVariable String room,@PathVariable String camera) { return lhc.state(room,camera); }
+    public JsonNode state(@PathVariable String room,@PathVariable String camera,HttpServletRequest request) { return lhc.state(room(room,request),camera,false); }
     @GetMapping("/v1/rooms/lhc/rooms/{room}/cameras/{camera}/snapshot")
-    public ResponseEntity<byte[]> snapshot(@PathVariable String room,@PathVariable String camera) {
-        var frame=lhc.snapshot(room,camera,false);var headers=new HttpHeaders();
+    public ResponseEntity<byte[]> snapshot(@PathVariable String room,@PathVariable String camera,HttpServletRequest request) {
+        var frame=lhc.snapshot(room(room,request),camera,false);var headers=new HttpHeaders();
         headers.setContentType(MediaType.IMAGE_JPEG);headers.setCacheControl(CacheControl.noStore());
         if(frame.frameId()!=null)headers.set("X-Frame-Id",frame.frameId());
         if(frame.capturedAt()!=null)headers.set("X-Capture-Timestamp",frame.capturedAt());
@@ -65,26 +77,29 @@ public class LhcController {
     }
     /** Lifecycle of LHC stream sessions; v1 LHC answers 409 STREAM_UNSUPPORTED (snapshots only) and DELETE 404. */
     @PostMapping("/v1/rooms/lhc/rooms/{room}/cameras/{camera}/stream-session")
-    public JsonNode createStream(@PathVariable String room,@PathVariable String camera,@RequestBody(required=false) StreamRequest body) {
-        lhc.requireConfigured();
+    public JsonNode createStream(@PathVariable String room,@PathVariable String camera,@RequestBody(required=false) StreamRequest body,HttpServletRequest request) {
+        room(room,request);
         if(body!=null && body.preferred_transport()!=null && !"webrtc".equals(body.preferred_transport()))throw new IllegalArgumentException("The only stream transport is webrtc.");
         return lhc.createStream(room,camera);
     }
     @DeleteMapping("/v1/rooms/lhc/rooms/{room}/cameras/{camera}/stream-session/{session}")
-    public Map<String,Object> closeStream(@PathVariable String room,@PathVariable String camera,@PathVariable String session) {
-        lhc.closeStream(room,camera,session);return Map.of("closed",true);
+    public Map<String,Object> closeStream(@PathVariable String room,@PathVariable String camera,@PathVariable String session,HttpServletRequest request) {
+        lhc.closeStream(room(room,request),camera,session);return Map.of("closed",true);
     }
 
     @GetMapping("/v1/rooms/jobs/{job}/lhc-link")
     public Map<String,Object> getLink(@PathVariable UUID job,HttpServletRequest request) {
-        lhc.requireConfigured();ownedJob(job,request);var out=link(job);
+        lhc.requireAccount(request);ownedJob(job,request);var out=link(job);
         if(out.get("lhcRoomId")==null)throw new ApiErrors.Coded(HttpStatus.NOT_FOUND,"LHC_NOT_LINKED","This room is not linked to an LHC room.",false);
         return out;
     }
-    /** Links the room to an LHC room the server's token can see; relinking replaces it (saved LHC cameras then need locating again). */
+    /**
+     * Links the room to an LHC room the server's token can see. Relinking replaces it: saved cameras of the previous LHC room stay, but no
+     * longer match (they are stored with their LHC room id, the web does not offer them and their export is stale) until linked back.
+     */
     @PutMapping("/v1/rooms/jobs/{job}/lhc-link")
     public Map<String,Object> putLink(@PathVariable UUID job,@RequestBody LinkRequest body,HttpServletRequest request) {
-        lhc.requireConfigured();ownedJob(job,request);
+        lhc.requireAccount(request);ownedJob(job,request);
         String room=LhcClient.room(body==null ? null:body.lhcRoomId());
         lhc.cameras(room,false);
         if(db.update("UPDATE room_lhc_links SET lhc_room_id=?,updated_at=now() WHERE job_id=?",room,job)==0)
@@ -93,7 +108,7 @@ public class LhcController {
     }
     @DeleteMapping("/v1/rooms/jobs/{job}/lhc-link")
     public Map<String,Object> deleteLink(@PathVariable UUID job,HttpServletRequest request) {
-        lhc.requireConfigured();ownedJob(job,request);
+        lhc.requireAccount(request);ownedJob(job,request);
         db.update("DELETE FROM room_lhc_links WHERE job_id=?",job);
         return link(job);
     }

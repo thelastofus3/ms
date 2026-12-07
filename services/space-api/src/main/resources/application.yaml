@@ -12,6 +12,12 @@ room:
     base-url: ${ROOM_LHC_BASE_URL:}
     token-file: ${ROOM_LHC_TOKEN_FILE:}
     freshness-ms: ${ROOM_LHC_FRESHNESS_MS:2000}
+    # Non-admin usernames allowed to use LHC cameras (comma-separated); administrators always are.
+    accounts: ${ROOM_LHC_ACCOUNTS:}
+    # All LHC calls of this server together (LHC allows 60 per 10 s per client), and at most this many in flight.
+    rate-limit: ${ROOM_LHC_RATE_LIMIT:50}
+    rate-window-ms: ${ROOM_LHC_RATE_WINDOW_MS:10000}
+    max-concurrent: ${ROOM_LHC_MAX_CONCURRENT:4}
 spring:
   datasource:
     url: ${ROOM_DATABASE_URL:jdbc:postgresql://localhost:15433/rooms}

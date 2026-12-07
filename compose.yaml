@@ -82,6 +82,7 @@ services:
       ROOM_LHC_BASE_URL: ${ROOM_LHC_BASE_URL:-}
       ROOM_LHC_TOKEN_FILE: ${ROOM_LHC_TOKEN_FILE:-}
       ROOM_LHC_FRESHNESS_MS: ${ROOM_LHC_FRESHNESS_MS:-2000}
+      ROOM_LHC_ACCOUNTS: ${ROOM_LHC_ACCOUNTS:-}
     volumes: ["${ROOM_LHC_TOKEN_DIR:-./.runtime/lhc-token}:/run/lhc-token:ro"]
     depends_on:
       room-db: { condition: service_healthy }

@@ -57,12 +57,14 @@ export function CameraDeck({ jobId, active = true, onState, controlRef }: { jobI
     void lhcApi.rooms(abort.signal).then(async rooms => {
       if (abort.signal.aborted) return;
       setLhcRooms(rooms);
-      const linked = await lhcApi.linkedRoom(jobId, abort.signal);
-      if (!abort.signal.aborted && linked && rooms.some(room => room.roomId === linked)) setLhcRoomId(value => value || linked);
+      try {
+        const linked = await lhcApi.linkedRoom(jobId, abort.signal);
+        if (!abort.signal.aborted && linked && rooms.some(room => room.roomId === linked)) setLhcRoomId(value => value || linked);
+      } catch (error) { if (!abort.signal.aborted) setLhcError(`The LHC room linked to this room could not be read: ${message(error)}`); }
     }).catch(error => {
       if (abort.signal.aborted) return;
-      // Not configured (or a service without LHC): no LHC source at all. Other failures still show it, with the reason.
-      if (error instanceof lhcApi.LhcError && (error.kind === "not_configured" || error.kind === "invalid" || error.status === 404)) { setLhcRooms(null); return; }
+      // Not configured, an older room service, or an account without LHC access: no LHC source at all. Other failures show it, with the reason.
+      if (error instanceof lhcApi.LhcError && error.hidesSource) { setLhcRooms(null); return; }
       setLhcRooms([]); setLhcError(message(error));
     });
     return () => abort.abort();
@@ -118,7 +120,7 @@ export function CameraDeck({ jobId, active = true, onState, controlRef }: { jobI
     setLhcError("");
     try {
       const linked = await lhcApi.linkedRoom(jobId);
-      if (linked && linked !== roomId && !window.confirm(`This room is linked to the LHC room ${linked}. Link it to ${roomId} instead? Cameras located for the other LHC room stop matching.`)) return;
+      if (linked && linked !== roomId && !window.confirm(`This room is linked to the LHC room ${linked}. Link it to ${roomId} instead? Cameras located for ${linked} stay saved but no longer match (and their exported poses become stale) until you link ${linked} again.`)) return;
       if (linked !== roomId) await lhcApi.link(jobId, roomId);
       selectedLhc.forEach(id => controls.current.get(`lhc-${id}`)?.current?.stopCamera());
       setSelectedLhc([]); setLhcCameras([]); setLhcLoaded(false); setLhcRoomId(roomId);

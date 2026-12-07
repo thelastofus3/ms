@@ -8,7 +8,7 @@ const lhcCamera = (id: string, status: string, geometry: string) => ({ room_id: 
   ptz: { moving: null, pan: null, tilt: null, zoom: null, units: "device_native", observed_at: null, state_revision: null, source: "unknown" } });
 const savedLhcCamera = { id: "saved-cam-1", name: "Door camera", sceneVersion: 1, revision: "r1", imageWidth: 320, imageHeight: 240, homography: [1, 0, 0, 0, 1, 0, 0, 0, 1], updatedAt: "2026-12-06T10:00:00Z", fitErrorMeters: 0.02,
   points: [{ image: { x: 0.1, y: 0.9 }, world: { x: -1, z: 1 } }, { image: { x: 0.9, y: 0.9 }, world: { x: 1, z: 1 } }, { image: { x: 0.9, y: 0.5 }, world: { x: 1, z: -1 } }, { image: { x: 0.1, y: 0.5 }, world: { x: -1, z: -1 } }],
-  geometry: null, source: "lhc", lhcCameraId: "cam-1", geometryRevision: "g1", ptzStateRevision: null };
+  geometry: null, source: "lhc", lhcRoomId: "room-1", lhcCameraId: "cam-1", geometryRevision: "g1", ptzStateRevision: null };
 
 async function testJpeg(page: Page) {
   await page.goto("about:blank");
@@ -24,6 +24,21 @@ test("the LHC source stays hidden when the server has no LHC configured", async 
   await expect(page.getByRole("navigation", { name: "Cameras in this browser" })).toBeVisible();
   await expect(page.getByRole("group", { name: "Camera source" })).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("the LHC source stays hidden for an account without LHC access, and shows other failures", async ({ page }) => {
+  await reconstructedRoom(page);
+  let answer: { status: number; json: unknown } = { status: 403, json: { message: "Admins only", code: "LHC_FORBIDDEN_ACCOUNT", retryable: false } };
+  await page.route(url => url.pathname.startsWith("/v1/rooms/lhc/"), route => route.fulfill(answer));
+  await page.goto("/#room-tracking?job=legacy-reconstructed");
+  await expect(page.getByRole("button", { name: "Start camera", exact: true })).toBeEnabled({ timeout: 15000 });
+  await expect(page.getByRole("group", { name: "Camera source" })).toHaveCount(0);
+  answer = { status: 502, json: { message: "LHC token rejected.", code: "LHC_UNAUTHORIZED", retryable: false } };
+  await page.reload();
+  const source = page.getByRole("group", { name: "Camera source" });
+  await expect(source).toBeVisible({ timeout: 15000 });
+  await source.getByRole("button", { name: "LHC room", exact: true }).click();
+  await expect(page.locator(".lhc-picker")).toContainText("LHC token rejected — ask the LHC admin for a new token.");
 });
 
 test("LHC room: link, pick an online camera, see its snapshots, and a geometry change marks the pose stale", async ({ page }) => {
@@ -44,7 +59,7 @@ test("LHC room: link, pick an online camera, see its snapshots, and a geometry c
   });
   await page.route("**/v1/rooms/jobs/legacy-reconstructed/lhc-link", route => {
     if (route.request().method() === "PUT") { linkBodies.push(route.request().postDataJSON()); linked = (route.request().postDataJSON() as { lhcRoomId: string }).lhcRoomId; return route.fulfill({ json: { lhcRoomId: linked } }); }
-    return linked ? route.fulfill({ json: { lhcRoomId: linked } }) : route.fulfill({ status: 404, json: { message: "Not linked" } });
+    return linked ? route.fulfill({ json: { lhcRoomId: linked } }) : route.fulfill({ status: 404, json: { message: "Not linked", code: "LHC_NOT_LINKED", retryable: false } });
   });
   await page.route("**/v1/rooms/jobs/legacy-reconstructed/tracking/cameras", route => route.fulfill({ json: [savedLhcCamera] }));
 
