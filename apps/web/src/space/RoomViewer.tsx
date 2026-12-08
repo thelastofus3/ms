@@ -4,6 +4,7 @@ import { RoomRenderer } from "./renderer";
 import type { Job, RoomManifest } from "./types";
 import * as trackingApi from "./tracking/api";
 import { PeopleAvatarPicker } from "./PeopleAvatarPicker";
+import { forgetTestAvatars, TestAvatarsPanel, testModeSaved } from "./TestAvatarsPanel";
 import { PeopleFusion, sharedPeople, type CameraObservation } from "./tracking/fusion";
 import type { CameraCalibration, LiveCameraState, TrackingSnapshot, WorldPerson } from "./tracking/types";
 import { DEFAULT_DISPLAY_MODE, DISPLAY_MODES, RateMeter, type DisplayMode } from "./tracking/interpolation";
@@ -20,6 +21,8 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
   const fusion = useRef(new PeopleFusion()), camerasRef = useRef<CameraCalibration[]>([]);
   camerasRef.current = cameras;
   const [showReferences, setShowReferences] = useState(true);
+  /** Hand-placed animated avatars, local to this browser (kept for the tab, per room, until test mode is left). */
+  const [testing, setTesting] = useState(() => testModeSaved(jobId));
   const [showCameraPositions, setShowCameraPositions] = useState(true);
   /** Measured update rates of the live people, refreshed once a second. */
   const [rates, setRates] = useState<{ cameraHz: number; fixHz: number; renderHz: number; ingestMs: number; mode: DisplayMode } | null>(null);
@@ -171,9 +174,10 @@ export function RoomViewer({ jobId, localCamera, stopCamera }: { jobId: string; 
     <section className="room-explorer" ref={container} aria-label={imported ? "Imported PLY orbit viewer" : "Room walking viewer"}>
       <div className="room-explorer-canvas" ref={host} />
       <div className="room-explorer-toolbar">
-        <div className="room-tool-actions">{!imported && <button className="room-primary" disabled={loading || !scene} onClick={() => void walk()}>{walking ? "Restart at start point" : "Start walking"}</button>}<button disabled={!scene} onClick={inspect}>Orbit view</button><button disabled={!scene} onClick={() => { inspect(); renderer.current?.topView(); }}>Top view</button><button disabled={!scene} onClick={() => { inspect(); renderer.current?.resetView(); }}>Reset view</button>{!imported && <button disabled={!people.length} onClick={() => { if (renderer.current?.focusPeople()) { setWalking(false); setStatus("Showing current human positions."); } }}>Find humans</button>}</div>
+        <div className="room-tool-actions">{!imported && <button className="room-primary" disabled={loading || !scene} onClick={() => void walk()}>{walking ? "Restart at start point" : "Start walking"}</button>}<button disabled={!scene} onClick={inspect}>Orbit view</button><button disabled={!scene} onClick={() => { inspect(); renderer.current?.topView(); }}>Top view</button><button disabled={!scene} onClick={() => { inspect(); renderer.current?.resetView(); }}>Reset view</button>{!imported && <button disabled={!people.length} onClick={() => { if (renderer.current?.focusPeople()) { setWalking(false); setStatus("Showing current human positions."); } }}>Find humans</button>}{!imported && <button aria-pressed={testing} disabled={!scene?.ready} title="Place avatars by hand and play animations. Only you see them." onClick={() => { if (testing) forgetTestAvatars(jobId); else { inspect(); setStatus("Test mode: click the floor to place an avatar."); } setTesting(!testing); }}>{testing ? "Leave test mode" : "Test avatars"}</button>}</div>
         <button disabled={!document.fullscreenEnabled} onClick={() => void toggleFullscreen()}>{fullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
       </div>
+      {testing && scene?.ready && <TestAvatarsPanel jobId={jobId} renderer={renderer} livePeople={people.length} />}
       <div className="room-explorer-status" role="status">{loading ? "Downloading reconstructed room…" : status}</div>
       {error && <p className="room-error room-explorer-error" role="alert">{error} <a href={`#rooms?job=${jobId}`}>Open setup</a></p>}
       {!imported && <div className="room-explorer-live"><label><input type="checkbox" checked={live} onChange={e => setLive(e.target.checked)} /> Live human markers</label>{scene && <span>{people.length - estimatedCount} floor-based · {estimatedCount} estimated · {cameraCount} active camera{cameraCount === 1 ? "" : "s"}</span>}

@@ -15,12 +15,9 @@ export const DEFAULT_AVATAR = "default", DEFAULT_AVATAR_URL = "/default-avatar";
  * recognition in the library), everyone else the look chosen here
  * (a green marker or one of the account's avatars). The choices are shared by Room viewer and Live cameras.
  */
-export function PeopleAvatarPicker({ renderer, ready }: { renderer: RefObject<RoomRenderer | undefined>; ready: boolean }) {
-  const [avatars, setAvatars] = useState<Capture[]>([]), [error, setError] = useState("");
-  // Nothing stored yet means nobody chose: the default avatar. An explicit "Green markers" is stored as "".
-  const [chosen, setChosen] = useState(() => localStorage.getItem(STORAGE_KEY) ?? DEFAULT_AVATAR);
-  const [defaultAvailable, setDefaultAvailable] = useState(false);
-  const recognize = useRecognitionEnabled();
+/** The looks an avatar in the room can have: the account's finished rigged avatars and, when the server has it, the default one. */
+export function useAvatarChoices() {
+  const [avatars, setAvatars] = useState<Capture[]>([]), [defaultAvailable, setDefaultAvailable] = useState(false);
   useEffect(() => {
     let active = true;
     // Optional list: a failure (or 401 from the photo service) must not sign the user out.
@@ -31,6 +28,17 @@ export function PeopleAvatarPicker({ renderer, ready }: { renderer: RefObject<Ro
       .then(response => { if (active) setDefaultAvailable(response.ok && !!response.headers.get("content-type")?.includes("json")); }).catch(() => {});
     return () => { active = false; };
   }, []);
+  return { avatars, defaultAvailable };
+}
+/** Rig package URL of a choice ("default" or an avatar id), or "" for none. */
+export const avatarChoiceUrl = (choice: string) => choice === DEFAULT_AVATAR ? DEFAULT_AVATAR_URL : choice ? rigUrl(choice) : "";
+
+export function PeopleAvatarPicker({ renderer, ready }: { renderer: RefObject<RoomRenderer | undefined>; ready: boolean }) {
+  const [error, setError] = useState("");
+  // Nothing stored yet means nobody chose: the default avatar. An explicit "Green markers" is stored as "".
+  const [chosen, setChosen] = useState(() => localStorage.getItem(STORAGE_KEY) ?? DEFAULT_AVATAR);
+  const { avatars, defaultAvailable } = useAvatarChoices();
+  const recognize = useRecognitionEnabled();
   const selected = chosen === DEFAULT_AVATAR ? defaultAvailable ? DEFAULT_AVATAR : "" : avatars.some(item => item.id === chosen) ? chosen : "";
   useEffect(() => {
     if (!ready) return;

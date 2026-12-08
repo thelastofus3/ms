@@ -13,6 +13,7 @@ import { PoseFollower, retargetBody, seatedPose } from "../gaussian/retarget";
 import type { BodyPose } from "./tracking/types";
 import { describeRoom, obstacleRuns, readGaussianPly, type RoomShape } from "./plyRoom";
 import { PoseInterpolator, RateMeter, type DisplayMode } from "./tracking/interpolation";
+import { ClipPlayer, clipLabel, type ClipName, type PlayerSettings } from "../gaussian/clips";
 
 /** A mirrored body pose older than this falls back to the walk/idle animation. */
 // Long enough to bridge a missed frame at two analysed frames a second; at 0.7 s the avatar kept dropping back to its idle animation.
@@ -38,12 +39,24 @@ type PersonMarker = {
   observedBody?: BodyPose; bodyAt: number; follower: PoseFollower; lift: number; crownHeight?: number;
 };
 
+/** A test avatar placed by hand (only in this browser): where it stands, what it plays and which rig package it wears. */
+export type TestAvatarSpec = { id: string; name: string; url: string; x: number; z: number; yaw: number; clip: ClipName; random: boolean; min: number; max: number };
+type TestAvatar = { spec: TestAvatarSpec; group: THREE.Group; ring: THREE.Mesh; label: THREE.Sprite; body: THREE.Mesh; avatar?: RiggedAvatar; avatarKey?: string; player?: ClipPlayer; lift: number; clip?: ClipName };
+const TEST_COLOR = new THREE.Color(0xc7b0ff);
+const settingsOf = (spec: TestAvatarSpec): PlayerSettings => ({ clip: spec.clip, random: spec.random, min: spec.min, max: spec.max });
+const insideBoundary = (boundary: [number, number][], x: number, z: number) => boundary.reduce((result, a, i) => { const b = boundary[(i + 1) % boundary.length]; return (a[1] > z) !== (b[1] > z) && x < (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1]) + a[0] ? !result : result; }, false);
+
 let physics: Promise<void> | undefined;
 const initializePhysics = () => physics ??= RAPIER.init();
 export class RoomRenderer {
   readonly canvas: HTMLCanvasElement;
   onPick?: (point: Point) => void;
   onStatus?: (message: string) => void;
+  /** Test mode: a click on open floor (with the facing towards the viewer), a click or drag on a test avatar, a clip change. */
+  onTestPick?: (spot: { x: number; z: number; yaw: number }) => void;
+  onTestSelect?: (id: string) => void;
+  onTestMoved?: (id: string, x: number, z: number) => void;
+  onTestClip?: (id: string, clip: ClipName) => void;
   private renderer = new THREE.WebGLRenderer({ antialias: false });
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(65, 1, 0.03, 1000);
@@ -53,6 +66,11 @@ export class RoomRenderer {
   private floorReferences = new THREE.Group();
   private trackingCameras = new THREE.Group();
   private peopleMarkers = new Map<string, PersonMarker>();
+  private testGroup = new THREE.Group();
+  private testAvatars = new Map<string, TestAvatar>();
+  private testMode = false;
+  private testSelected = "";
+  private dragging?: { id: string; moved: boolean; x: number; z: number };
   /** Where each person is drawn between measurements; see `DisplayMode`. */
   private display = new PoseInterpolator();
   private renderRate = new RateMeter();
@@ -109,7 +127,7 @@ export class RoomRenderer {
     this.scene.background = new THREE.Color("#101820");
     this.spark = new SparkRenderer({ renderer: this.renderer, accumExtSplats: true, covSplats: true,
       lodSplatCount: matchMedia("(pointer: coarse)").matches ? 500000 : 1500000 });
-    this.scene.add(this.spark, this.root, this.people, this.floorReferences, this.trackingCameras);
+    this.scene.add(this.spark, this.root, this.people, this.testGroup, this.floorReferences, this.trackingCameras);
     this.root.add(this.annotations);
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.enableDamping = true;
@@ -119,6 +137,9 @@ export class RoomRenderer {
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(host);
     this.canvas.addEventListener("pointerdown", this.pointerDown);
+    // Capture phase: runs before the orbit controls, so dragging a test avatar does not also orbit the view.
+    this.canvas.addEventListener("pointerdown", this.testPointerDown, true);
+    this.canvas.addEventListener("pointermove", this.testPointerMove);
     this.canvas.addEventListener("pointerup", this.pointerUp);
     this.canvas.addEventListener("click", this.lock);
     document.addEventListener("pointerlockchange", this.unlock);
@@ -164,6 +185,7 @@ export class RoomRenderer {
   private pointerDown = (e: PointerEvent) => { this.down = e.button === 0 ? { x: e.clientX, y: e.clientY } : undefined; };
   private pointerUp = (e: PointerEvent) => {
     const down = this.down; this.down = undefined;
+    if (this.testMode && !this.walking && e.button === 0) { this.testPointerUp(e, down); return; }
     if (e.button !== 0 || this.tool === "review" || this.walking || !this.onPick || !(this.collision ?? this.mesh) || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
     const rect = this.canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, -(e.clientY - rect.top) / rect.height * 2 + 1), this.camera);
@@ -229,6 +251,7 @@ export class RoomRenderer {
         if (marker.avatar) this.animateAvatar(marker, elapsed);
       }
     }
+    if (this.testAvatars.size) for (const state of this.testAvatars.values()) if (state.player) this.animateTest(state, elapsed);
     this.renderer.render(this.scene, this.camera);
     this.renderRate.tick(now);
     this.frameTime = this.frameTime * 0.97 + elapsed * 1000 * 0.03;
@@ -280,7 +303,7 @@ export class RoomRenderer {
   roomShape(): RoomShape | undefined {
     return this.plyCloud ? describeRoom(this.plyCloud.centres, this.plyCloud.normals) : undefined;
   }
-  setTool(tool: CalibrationTool) { this.tool = tool; this.canvas.style.cursor = tool === "review" ? "grab" : "crosshair"; }
+  setTool(tool: CalibrationTool) { this.tool = tool; this.canvas.style.cursor = tool === "review" && !this.testMode ? "grab" : "crosshair"; }
   preview(calibration: Calibration) {
     if (!this.manifest || this.walking) return;
     this.calibration = calibration;
@@ -484,6 +507,151 @@ export class RoomRenderer {
     const hips = mirrored || sitting ? observed?.hipHeight : undefined, wanted = hips !== undefined ? Math.max(grounded, hips - rest[0][1]) : grounded;
     marker.lift += (wanted - marker.lift) * (elapsed > 0 ? 1 - Math.exp(-elapsed * 6) : 1);
     avatar.mesh.position.y = marker.lift;
+  }
+  /** Test mode: clicks on the floor place or move test avatars instead of picking calibration points. Off removes them all. */
+  setTestMode(on: boolean) {
+    this.testMode = on; this.dragging = undefined;
+    this.canvas.style.cursor = on || this.tool !== "review" ? "crosshair" : "grab";
+    if (!on) this.setTestAvatars([]);
+  }
+  setTestSelection(id: string) {
+    this.testSelected = id;
+    for (const [key, state] of this.testAvatars) { const material = state.ring.material as THREE.MeshBasicMaterial; material.opacity = key === id ? 1 : 0.45; state.ring.scale.setScalar(key === id ? 1.25 : 1); }
+  }
+  /** Brings the placed test avatars in line with `specs`: new ones appear, missing ones go, changed ones move or switch clip. */
+  setTestAvatars(specs: TestAvatarSpec[]) {
+    const wanted = new Set(specs.map(spec => spec.id));
+    for (const id of [...this.testAvatars.keys()]) if (!wanted.has(id)) this.removeTestAvatar(id);
+    const n = this.manifest?.navigation;
+    if (!n || this.disposed) return;
+    for (const spec of specs) {
+      const state = this.testAvatars.get(spec.id);
+      if (!state) {
+        const group = new THREE.Group();
+        const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.18, 1.29, 4, 10), new THREE.MeshBasicMaterial({ color: TEST_COLOR, transparent: true, opacity: 0.42, depthWrite: false }));
+        body.position.y = 0.825; group.add(body);
+        const ring = new THREE.Mesh(new THREE.RingGeometry(0.24, 0.29, 32), new THREE.MeshBasicMaterial({ color: TEST_COLOR, transparent: true, side: THREE.DoubleSide, depthTest: false, depthWrite: false }));
+        ring.rotation.x = -Math.PI / 2; ring.position.y = 0.015; ring.renderOrder = 1000; group.add(ring);
+        const label = new THREE.Sprite(new THREE.SpriteMaterial({ depthTest: false, depthWrite: false }));
+        label.position.y = 1.95; label.renderOrder = 1001; group.add(label);
+        this.updateTrackingLabel(label, `${spec.name} · ${clipLabel(spec.clip)}`, TEST_COLOR, 0.2);
+        group.position.set(spec.x, n.floorY, spec.z); this.testGroup.add(group);
+        const created: TestAvatar = { spec, group, ring, label, body, lift: 0 };
+        this.testAvatars.set(spec.id, created); void this.loadTestAvatar(created);
+        continue;
+      }
+      const before = state.spec; state.spec = spec;
+      if (before.url !== spec.url) void this.loadTestAvatar(state);
+      if (before.x !== spec.x || before.z !== spec.z || before.yaw !== spec.yaw) { state.player?.place(spec.x, spec.z, spec.yaw); state.group.position.set(spec.x, n.floorY, spec.z); }
+      state.player?.configure(settingsOf(spec));
+      if (before.name !== spec.name) this.updateTrackingLabel(state.label, `${spec.name} · ${clipLabel(state.clip ?? spec.clip)}`, TEST_COLOR, 0.2);
+    }
+    this.setTestSelection(this.testSelected);
+  }
+  private async loadTestAvatar(state: TestAvatar) {
+    const url = state.spec.url;
+    state.avatarKey = url; state.player = undefined;
+    if (state.avatar) { state.group.remove(state.avatar.mesh); state.avatar.dispose(); state.avatar = undefined; state.body.visible = true; }
+    if (!url) return;
+    try {
+      const avatar = await RiggedAvatar.create(await this.avatarPackageFor(url));
+      if (this.disposed || state.avatarKey !== url || this.testAvatars.get(state.spec.id) !== state) { avatar.dispose(); return; }
+      state.avatar = avatar; state.group.add(avatar.mesh); state.body.visible = false;
+      state.player = new ClipPlayer(avatar.rig.data, settingsOf(state.spec), { x: state.spec.x, z: state.spec.z, yaw: state.spec.yaw }, { route: (x, z, yaw) => this.walkRoute(x, z, yaw) });
+      this.animateTest(state, 0);
+    } catch (error) {
+      if (state.avatarKey === url) this.onStatus?.(`${state.spec.name}: the avatar could not be loaded (${error instanceof Error ? error.message : String(error)}). A marker stands in, without animation.`);
+    }
+  }
+  private animateTest(state: TestAvatar, elapsed: number) {
+    const avatar = state.avatar!, frame = state.player!.update(elapsed), floorY = this.manifest?.navigation?.floorY ?? 0;
+    // While dragged, the avatar stays where the pointer put it.
+    if (this.dragging?.id !== state.spec.id) state.group.position.set(frame.x, floorY, frame.z);
+    avatar.mesh.rotation.y = frame.yaw;
+    avatar.pose(frame.angles);
+    // As for tracked people: a seated or stepping pose is lowered until the lowest joint reaches the floor.
+    const rest = avatar.rig.data.rest_joints, grounded = Math.min(...rest.map(joint => joint[1])) - Math.min(...avatar.rig.jointHeights(frame.angles));
+    state.lift += (grounded - state.lift) * (elapsed > 0 ? 1 - Math.exp(-elapsed * 10) : 1);
+    avatar.mesh.position.y = state.lift;
+    if (frame.clip !== state.clip) { state.clip = frame.clip; this.updateTrackingLabel(state.label, `${state.spec.name} · ${clipLabel(frame.clip)}`, TEST_COLOR, 0.2); this.onTestClip?.(state.spec.id, frame.clip); }
+  }
+  private removeTestAvatar(id: string) {
+    const state = this.testAvatars.get(id);
+    if (!state) return;
+    state.avatarKey = undefined;
+    if (state.avatar) { state.group.remove(state.avatar.mesh); state.avatar.dispose(); }
+    this.disposeMeshes(state.group); this.testGroup.remove(state.group); this.testAvatars.delete(id);
+    if (this.dragging?.id === id) this.dragging = undefined;
+  }
+  /** Yaw that makes an avatar at (x, z) face the viewer (avatars face +z at yaw 0). */
+  facingCamera(x: number, z: number) { return Math.atan2(this.camera.position.x - x, this.camera.position.z - z); }
+  /** Why a person cannot stand at (x, z), or "" when they can: outside the walking area, in an obstacle box, under furniture. */
+  testSpot(x: number, z: number): string {
+    const n = this.manifest?.navigation;
+    if (!n || !this.manifest?.ready) return "Finish the room setup (floor and walking area) before placing avatars.";
+    if (!insideBoundary(n.boundary, x, z)) return "That spot is outside the room's walking area. Click open floor inside the room.";
+    if (n.obstacles.some(box => Math.abs(x - box.center[0]) <= box.size[0] / 2 && Math.abs(z - box.center[2]) <= box.size[2] / 2)) return "An obstacle stands there. Click open floor.";
+    // Looking down from head height: a surface higher than 30 cm above the floor is furniture, not floor.
+    if (this.collision && new THREE.Raycaster(new THREE.Vector3(x, n.floorY + 1.9, z), new THREE.Vector3(0, -1, 0), 0, 1.6).intersectObject(this.collision, true).length) return "Furniture stands there. Click open floor.";
+    return "";
+  }
+  /** Free floor ahead of (x, z) in direction `yaw`, keeping a body's half-width from anything in the way (at most 1.5 m). */
+  private freeLength(x: number, z: number, yaw: number) {
+    const dx = Math.sin(yaw), dz = Math.cos(yaw);
+    for (let step = 1; step <= 10; step++) { const ahead = step * 0.15 + 0.25; if (this.testSpot(x + dx * ahead, z + dz * ahead)) return (step - 1) * 0.15; }
+    return 1.5;
+  }
+  /** Direction (relative to the facing) and length of a back-and-forth walk: ahead if a metre is free, else the freest side. */
+  private walkRoute(x: number, z: number, yaw: number) {
+    let best = { turn: 0, length: 0 };
+    for (const turn of [0, Math.PI, Math.PI / 2, -Math.PI / 2]) { const length = this.freeLength(x, z, yaw + turn); if (length > best.length) best = { turn, length }; if (length >= 1) break; }
+    return best;
+  }
+  private pointerRay(e: { clientX: number; clientY: number }) {
+    const rect = this.canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, -(e.clientY - rect.top) / rect.height * 2 + 1), this.camera);
+    return ray;
+  }
+  private floorAt(e: { clientX: number; clientY: number }) {
+    const n = this.manifest?.navigation; if (!n) return;
+    return this.pointerRay(e).ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -n.floorY), new THREE.Vector3()) ?? undefined;
+  }
+  private testAvatarAt(e: { clientX: number; clientY: number }) {
+    const ray = this.pointerRay(e).ray;
+    let found = "", nearest = 0.3 ** 2;
+    for (const [id, state] of this.testAvatars) {
+      const foot = state.group.position, distance = ray.distanceSqToSegment(foot, foot.clone().add(new THREE.Vector3(0, 1.75, 0)));
+      if (distance < nearest) { nearest = distance; found = id; }
+    }
+    return found;
+  }
+  private testPointerDown = (e: PointerEvent) => {
+    if (!this.testMode || this.walking || e.button !== 0) return;
+    const id = this.testAvatarAt(e);
+    if (!id) return;
+    this.dragging = { id, moved: false, x: 0, z: 0 }; this.controls.enabled = false; this.canvas.setPointerCapture(e.pointerId);
+    this.setTestSelection(id); this.onTestSelect?.(id);
+  };
+  private testPointerMove = (e: PointerEvent) => {
+    const drag = this.dragging, state = drag && this.testAvatars.get(drag.id), spot = state && this.floorAt(e);
+    if (!drag || !state || !spot || this.testSpot(spot.x, spot.z)) return;
+    drag.moved = true; drag.x = spot.x; drag.z = spot.z;
+    state.group.position.set(spot.x, state.group.position.y, spot.z);
+  };
+  private testPointerUp(e: PointerEvent, down?: { x: number; y: number }) {
+    const drag = this.dragging;
+    if (drag) {
+      this.dragging = undefined; this.controls.enabled = !this.paused;
+      const state = this.testAvatars.get(drag.id);
+      if (drag.moved && state) { state.player?.place(drag.x, drag.z, state.spec.yaw); this.onTestMoved?.(drag.id, drag.x, drag.z); }
+      return;
+    }
+    if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+    const spot = this.floorAt(e);
+    if (!spot) { this.onStatus?.("Point at the floor to place an avatar. Top view makes it easy."); return; }
+    const problem = this.testSpot(spot.x, spot.z);
+    if (problem) { this.onStatus?.(problem); return; }
+    this.onTestPick?.({ x: spot.x, z: spot.z, yaw: this.facingCamera(spot.x, spot.z) });
   }
   private removeMarker(id: string) {
     const marker = this.peopleMarkers.get(id);
@@ -763,12 +931,12 @@ export class RoomRenderer {
       (Array.isArray(object.material) ? object.material : [object.material]).forEach(m => { if (m instanceof THREE.SpriteMaterial) m.map?.dispose(); m.dispose(); });
     }
   }); }
-  private clear() { this.disposeMeshes(this.trackingCameras); this.trackingCameras.clear(); this.disposeMeshes(this.floorReferences); this.floorReferences.clear(); for (const id of [...this.peopleMarkers.keys()]) this.removeMarker(id); this.disposeMeshes(this.people); this.people.clear(); this.mesh?.dispose(); this.mesh = undefined; if (this.collision) this.disposeMeshes(this.collision); this.collision = undefined; this.root.clear(); this.disposeMeshes(this.annotations); this.annotations.clear(); this.root.add(this.annotations); }
+  private clear() { this.disposeMeshes(this.trackingCameras); this.trackingCameras.clear(); this.disposeMeshes(this.floorReferences); this.floorReferences.clear(); for (const id of [...this.peopleMarkers.keys()]) this.removeMarker(id); for (const id of [...this.testAvatars.keys()]) this.removeTestAvatar(id); this.disposeMeshes(this.people); this.people.clear(); this.mesh?.dispose(); this.mesh = undefined; if (this.collision) this.disposeMeshes(this.collision); this.collision = undefined; this.root.clear(); this.disposeMeshes(this.annotations); this.annotations.clear(); this.root.add(this.annotations); }
   dispose() {
     this.avatarAbort.abort();
     if (this.disposed) return;
     this.disposed = true; ++this.generation; this.abort.abort(); this.inspect(); this.stopRendering(); this.observer.disconnect(); this.controls.removeEventListener("start", this.orbitStart); this.controls.removeEventListener("end", this.orbitEnd); this.controls.dispose();
-    this.canvas.removeEventListener("pointerdown", this.pointerDown); this.canvas.removeEventListener("pointerup", this.pointerUp); this.canvas.removeEventListener("click", this.lock);
+    this.canvas.removeEventListener("pointerdown", this.pointerDown); this.canvas.removeEventListener("pointerdown", this.testPointerDown, true); this.canvas.removeEventListener("pointermove", this.testPointerMove); this.canvas.removeEventListener("pointerup", this.pointerUp); this.canvas.removeEventListener("click", this.lock);
     document.removeEventListener("pointerlockchange", this.unlock); document.removeEventListener("pointerlockerror", this.lockError); document.removeEventListener("mousemove", this.mouse);
     window.removeEventListener("keydown", this.keyDown); window.removeEventListener("keyup", this.keyUp); window.removeEventListener("blur", this.blur); document.removeEventListener("visibilitychange", this.visibility);
     this.canvas.remove();

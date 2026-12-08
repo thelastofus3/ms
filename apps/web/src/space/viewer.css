@@ -33,4 +33,25 @@
 .room-viewer-reference-controls select { width:auto; max-width:100%; margin:0; }
 .room-viewer-reference-controls span { flex:1 1 300px; line-height:1.5; }
 .room-viewer-page > .room-help { max-width:90ch; font-size:13px; line-height:1.6; }
+.room-test-panel { position:absolute; top:64px; right:16px; width:300px; max-height:calc(100% - 260px); overflow:auto; display:flex; flex-direction:column; gap:9px; padding:12px 14px; border:1px solid #c7b0ff55; border-radius:12px; background:#0f1526e6; backdrop-filter:blur(8px); font-size:13px; color:var(--text); }
+.room-test-panel header { display:grid; gap:2px; }
+.room-test-panel header strong { color:#c7b0ff; font-size:14px; }
+.room-test-panel header span, .room-test-hint, .room-test-panel footer span { color:var(--muted); font-size:12px; line-height:1.4; }
+.room-test-hint, .room-test-message { margin:0; }
+.room-test-message { color:var(--warn); font-size:12px; }
+.room-test-panel label { display:flex; align-items:center; gap:8px; margin:0; color:var(--text); font-size:13px; }
+.room-test-panel select { flex:1; width:auto; min-width:0; margin:0; padding:5px 8px; font-size:13px; }
+.room-test-panel input[type=number] { width:58px; margin:0; padding:4px 6px; font-size:13px; }
+.room-test-panel input[type=range] { flex:1; margin:0; }
+.room-test-panel input[type=checkbox] { width:auto; margin:0; }
+.room-test-panel ul { display:grid; gap:4px; margin:0; padding:0; list-style:none; }
+.room-test-panel ul button { display:flex; width:100%; justify-content:space-between; gap:8px; padding:6px 9px; font-size:13px; text-align:left; background:#182036cc; border-color:#ffffff1f; }
+.room-test-panel ul button[aria-pressed=true] { border-color:#c7b0ff; background:#c7b0ff24; }
+.room-test-panel ul small { color:var(--muted); font-size:12px; }
+.room-test-panel fieldset { display:grid; gap:8px; margin:0; padding:10px; border:1px solid #ffffff1f; border-radius:10px; }
+.room-test-range { display:flex; gap:8px; flex-wrap:wrap; }
+.room-test-actions, .room-test-panel footer { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.room-test-panel button { font-size:12px; padding:6px 10px; }
+.room-test-panel button[aria-pressed=true] { border-color:#c7b0ff; }
+@media(max-width:700px) { .room-test-panel { left:16px; right:16px; width:auto; top:110px; max-height:calc(100% - 230px); } }
 @media(max-width:700px) { .room-explorer { height:75dvh; min-height:450px; } .room-explorer-toolbar { align-items:flex-start; } .room-explorer-toolbar .room-tool-actions { max-width:75%; } .room-explorer-status { bottom:92px; max-width:calc(100% - 32px); } .room-explorer-live { left:16px; right:auto; align-items:flex-start; } }
