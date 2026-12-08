@@ -120,14 +120,18 @@ export type PlayerFrame = { angles: number[][]; x: number; z: number; yaw: numbe
 export type RouteFinder = (x: number, z: number, yaw: number) => { turn: number; length: number };
 type Playing = { clip: ClipName; params: ClipParams; started: number; until: number };
 
+/** Fastest turn of the facing during a cross-fade, rad/s: a half turn takes about a second, not one blend time. */
+export const BLEND_TURN_RATE = Math.PI / TURN_SECONDS;
 /**
  * Plays clips on one avatar. Root motion is carried over: when a clip ends, the next starts where and facing the way the
- * last one left the avatar. Joints and facing cross-fade over `blend` seconds (twice that to and from sitting).
+ * last one left the avatar. Joints and facing cross-fade from what was last shown over `blend` seconds (twice that to and
+ * from sitting, longer when the facing must turn far).
  */
 export class ClipPlayer {
   private time = 0;
   private current!: Playing;
-  private previous?: { playing: Playing; yaw: number; since: number; blend: number };
+  private previous?: { angles: number[][]; yaw: number; since: number; blend: number };
+  private last?: { angles: number[][]; yaw: number };
   constructor(private rig: RigData, private settings: PlayerSettings, private home: { x: number; z: number; yaw: number }, private options: { random?: () => number; route?: RouteFinder; blend?: number } = {}) {
     this.start(settings.clip, settings.random ? this.duration() : Infinity, false);
   }
@@ -143,20 +147,23 @@ export class ClipPlayer {
     return { frame, x: this.home.x + frame.x * c + frame.z * s, z: this.home.z - frame.x * s + frame.z * c, yaw: this.home.yaw + frame.yaw };
   }
   private start(clip: ClipName, duration: number, blend = true) {
-    if (blend && this.current) {
-      const now = this.root(this.current);
-      // Sitting down or getting up moves the legs a long way: twice the blend time, or the legs snap.
-      this.previous = { playing: this.current, yaw: now.yaw, since: this.time, blend: this.blend * ([clip, this.current.clip].includes("sit") ? 2 : 1) };
-      this.home = { x: now.x, z: now.z, yaw: wrapAngle(now.yaw) };
-    }
+    const leaving = blend && this.current ? this.current.clip : undefined;
+    if (leaving) { const now = this.root(this.current); this.home = { x: now.x, z: now.z, yaw: wrapAngle(now.yaw) }; }
     this.current = { clip, params: {}, started: this.time, until: this.time + duration };
     this.current.params = this.params(clip);
+    if (leaving && this.last) {
+      // From the pose on screen, also when a cross-fade is interrupted. Sitting down or getting up moves the legs a long
+      // way (twice the blend time); a walk that sets off the other way turns at most BLEND_TURN_RATE.
+      const turn = Math.abs(wrapAngle(this.root(this.current).yaw - this.last.yaw));
+      this.previous = { ...this.last, since: this.time, blend: Math.max(this.blend * ([clip, leaving].includes("sit") ? 2 : 1), turn / BLEND_TURN_RATE) };
+    }
   }
   /** Moves the avatar (keeps the clip running from its new place). */
   place(x: number, z: number, yaw: number) { this.home = { x, z, yaw }; this.current.started = this.time; this.current.params = this.params(this.current.clip); this.previous = undefined; }
   configure(settings: PlayerSettings) {
     const before = this.settings; this.settings = settings;
-    if (settings.clip !== before.clip) this.start(settings.clip, settings.random ? this.duration() : Infinity);
+    // Without the random loop the menu's clip is what plays, also after the loop had moved on to another one.
+    if (settings.clip !== before.clip || !settings.random && this.current.clip !== settings.clip) this.start(settings.clip, settings.random ? this.duration() : Infinity);
     else if (settings.random !== before.random) this.current.until = settings.random ? this.time + this.duration() : Infinity;
     else if (settings.random && (settings.min !== before.min || settings.max !== before.max)) this.current.until = Math.min(this.current.until, this.time + Math.max(settings.min, settings.max));
   }
@@ -164,12 +171,11 @@ export class ClipPlayer {
   update(elapsed: number): PlayerFrame {
     this.time += Math.max(0, elapsed);
     if (this.time >= this.current.until) { const next = nextRandomClip(this.current.clip, this.settings.min, this.settings.max, this.options.random ?? Math.random); this.start(next.clip, next.duration); }
-    const now = this.root(this.current);
-    if (!this.previous) return { angles: now.frame.angles, x: now.x, z: now.z, yaw: now.yaw, clip: this.current.clip };
-    const w = smooth((this.time - this.previous.since) / this.previous.blend);
+    const now = this.root(this.current), from = this.previous;
+    const w = from ? smooth((this.time - from.since) / from.blend) : 1;
     if (w >= 1) this.previous = undefined;
-    const before = this.previous ? clipFrame(this.rig, this.previous.playing.clip, this.time - this.previous.playing.started, this.previous.playing.params).angles : now.frame.angles;
-    const yaw = this.previous ? this.previous.yaw + wrapAngle(now.yaw - this.previous.yaw) * w : now.yaw;
-    return { angles: blendPoses(before, now.frame.angles, w), x: now.x, z: now.z, yaw, clip: this.current.clip };
+    const angles = from ? blendPoses(from.angles, now.frame.angles, w) : now.frame.angles, yaw = from ? from.yaw + wrapAngle(now.yaw - from.yaw) * w : now.yaw;
+    this.last = { angles, yaw };
+    return { angles, x: now.x, z: now.z, yaw, clip: this.current.clip };
   }
 }

@@ -36,10 +36,33 @@ test("test mode places an animated avatar on the floor, switches and loops its a
   // The scene survives a reload of the tab, then the avatar is removed and test mode left.
   await page.reload();
   await expect(page.getByRole("complementary", { name: "Test avatars" }).getByRole("list", { name: "Placed test avatars" }).getByRole("button")).toHaveCount(1, { timeout: 15000 });
-  await page.getByRole("complementary", { name: "Test avatars" }).getByRole("button", { name: "Remove", exact: true }).click();
+  const panelAgain = page.getByRole("complementary", { name: "Test avatars" });
+  await panelAgain.getByRole("button", { name: "Move…" }).click();
+  await expect(panelAgain).toContainText("Escape cancels");
+  await page.keyboard.press("Escape");
+  await expect(panelAgain.getByRole("button", { name: "Move…" })).toHaveAttribute("aria-pressed", "false");
+  await panelAgain.getByRole("button", { name: "Remove", exact: true }).click();
   await expect(page.getByRole("list", { name: "Placed test avatars" })).toHaveCount(0);
   await page.getByRole("button", { name: "Leave test mode" }).click();
   await expect(page.getByRole("complementary", { name: "Test avatars" })).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("room-test-avatars:legacy-reconstructed"))).toBeNull();
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("saved test avatars of an older room setup or off the open floor are not restored", async ({ page }) => {
+  await reconstructedRoom(page);
+  await defaultAvatar(page);
+  const spec = (id: string, x: number, version: number) => ({ version, specs: [{ id, name: "Avatar 1", url: "/default-avatar", x, z: 0, yaw: 0, clip: "wave", random: false, min: 2, max: 5 }] });
+  await page.addInitScript(value => { if (!sessionStorage.getItem("seeded")) { sessionStorage.setItem("seeded", "1"); sessionStorage.setItem("room-test-avatars:legacy-reconstructed", value); } }, JSON.stringify(spec("old", 1, 0)));
+  await page.goto("/#room-viewer?job=legacy-reconstructed");
+  const panel = page.getByRole("complementary", { name: "Test avatars" });
+  await expect(panel).toContainText("1 saved test avatar was removed", { timeout: 15000 });
+  await expect(panel.getByRole("list", { name: "Placed test avatars" })).toHaveCount(0);
+  // Same version, but outside the walking area (the room is 10 × 10 m).
+  await page.evaluate(value => sessionStorage.setItem("room-test-avatars:legacy-reconstructed", value), JSON.stringify(spec("outside", 7, 1)));
+  await page.reload();
+  await expect(page.getByRole("complementary", { name: "Test avatars" })).toContainText("no longer open floor", { timeout: 15000 });
+  await page.evaluate(value => sessionStorage.setItem("room-test-avatars:legacy-reconstructed", value), JSON.stringify(spec("inside", 1, 1)));
+  await page.reload();
+  await expect(page.getByRole("list", { name: "Placed test avatars" }).getByRole("button")).toHaveCount(1, { timeout: 15000 });
 });

@@ -10,29 +10,36 @@ const STORAGE_KEY = "room-viewer-people-avatar";
  */
 export const DEFAULT_AVATAR = "default", DEFAULT_AVATAR_URL = "/default-avatar";
 
+type Choices = { avatars: Capture[]; defaultAvailable: boolean };
+let shared: { at: number; request: Promise<Choices> } | undefined;
+/** One request for every picker opened together (people picker and test-avatar panel); asked again after a few seconds. */
+function loadChoices(): Promise<Choices> {
+  if (shared && Date.now() - shared.at < 5000) return shared.request;
+  // Optional list: a failure (or 401 from the photo service) must not sign the user out.
+  const avatars = fetch(photoApi).then(response => response.ok ? response.json() : []).then((items: Capture[]) => items.filter(item => item.job?.state === "done" && item.job.result?.rig)).catch(() => [] as Capture[]);
+  // A single-page fallback answers unknown paths with index.html and 200, so the answer must also be JSON.
+  const fallback = fetch(`${DEFAULT_AVATAR_URL}/manifest.json`, { method: "HEAD" }).then(response => response.ok && !!response.headers.get("content-type")?.includes("json")).catch(() => false);
+  shared = { at: Date.now(), request: Promise.all([avatars, fallback]).then(([avatars, defaultAvailable]) => ({ avatars, defaultAvailable })) };
+  return shared.request;
+}
+/** The looks an avatar in the room can have: the account's finished rigged avatars and, when the server has it, the default one. */
+export function useAvatarChoices() {
+  const [choices, setChoices] = useState<Choices & { loaded: boolean }>({ avatars: [], defaultAvailable: false, loaded: false });
+  useEffect(() => {
+    let active = true;
+    void loadChoices().then(result => { if (active) setChoices({ ...result, loaded: true }); });
+    return () => { active = false; };
+  }, []);
+  return choices;
+}
+/** Rig package URL of a choice ("default" or an avatar id), or "" for none. */
+export const avatarChoiceUrl = (choice: string) => choice === DEFAULT_AVATAR ? DEFAULT_AVATAR_URL : choice ? rigUrl(choice) : "";
+
 /**
  * How people appear in the room: someone recognised by face wears their own avatar (only avatars that did not opt out of
  * recognition in the library), everyone else the look chosen here
  * (a green marker or one of the account's avatars). The choices are shared by Room viewer and Live cameras.
  */
-/** The looks an avatar in the room can have: the account's finished rigged avatars and, when the server has it, the default one. */
-export function useAvatarChoices() {
-  const [avatars, setAvatars] = useState<Capture[]>([]), [defaultAvailable, setDefaultAvailable] = useState(false);
-  useEffect(() => {
-    let active = true;
-    // Optional list: a failure (or 401 from the photo service) must not sign the user out.
-    fetch(photoApi).then(response => response.ok ? response.json() : [])
-      .then((items: Capture[]) => { if (active) setAvatars(items.filter(item => item.job?.state === "done" && item.job.result?.rig)); }).catch(() => {});
-    // A single-page fallback answers unknown paths with index.html and 200, so the answer must also be JSON.
-    fetch(`${DEFAULT_AVATAR_URL}/manifest.json`, { method: "HEAD" })
-      .then(response => { if (active) setDefaultAvailable(response.ok && !!response.headers.get("content-type")?.includes("json")); }).catch(() => {});
-    return () => { active = false; };
-  }, []);
-  return { avatars, defaultAvailable };
-}
-/** Rig package URL of a choice ("default" or an avatar id), or "" for none. */
-export const avatarChoiceUrl = (choice: string) => choice === DEFAULT_AVATAR ? DEFAULT_AVATAR_URL : choice ? rigUrl(choice) : "";
-
 export function PeopleAvatarPicker({ renderer, ready }: { renderer: RefObject<RoomRenderer | undefined>; ready: boolean }) {
   const [error, setError] = useState("");
   // Nothing stored yet means nobody chose: the default avatar. An explicit "Green markers" is stored as "".

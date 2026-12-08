@@ -14,6 +14,7 @@ import type { BodyPose } from "./tracking/types";
 import { describeRoom, obstacleRuns, readGaussianPly, type RoomShape } from "./plyRoom";
 import { PoseInterpolator, RateMeter, type DisplayMode } from "./tracking/interpolation";
 import { ClipPlayer, clipLabel, type ClipName, type PlayerSettings } from "../gaussian/clips";
+import { buildOccupancy, freeLength, FURNITURE, OBSTACLE, type Occupancy, occupancyAt, OUTSIDE } from "./occupancy";
 
 /** A mirrored body pose older than this falls back to the walk/idle animation. */
 // Long enough to bridge a missed frame at two analysed frames a second; at 0.7 s the avatar kept dropping back to its idle animation.
@@ -44,7 +45,6 @@ export type TestAvatarSpec = { id: string; name: string; url: string; x: number;
 type TestAvatar = { spec: TestAvatarSpec; group: THREE.Group; ring: THREE.Mesh; label: THREE.Sprite; body: THREE.Mesh; avatar?: RiggedAvatar; avatarKey?: string; player?: ClipPlayer; lift: number; clip?: ClipName };
 const TEST_COLOR = new THREE.Color(0xc7b0ff);
 const settingsOf = (spec: TestAvatarSpec): PlayerSettings => ({ clip: spec.clip, random: spec.random, min: spec.min, max: spec.max });
-const insideBoundary = (boundary: [number, number][], x: number, z: number) => boundary.reduce((result, a, i) => { const b = boundary[(i + 1) % boundary.length]; return (a[1] > z) !== (b[1] > z) && x < (b[0] - a[0]) * (z - a[1]) / (b[1] - a[1]) + a[0] ? !result : result; }, false);
 
 let physics: Promise<void> | undefined;
 const initializePhysics = () => physics ??= RAPIER.init();
@@ -71,6 +71,8 @@ export class RoomRenderer {
   private testMode = false;
   private testSelected = "";
   private dragging?: { id: string; moved: boolean; x: number; z: number };
+  /** Where people can stand, built once per loaded room the first time test mode needs it (see `occupancy.ts`). */
+  private occupancy?: Occupancy;
   /** Where each person is drawn between measurements; see `DisplayMode`. */
   private display = new PoseInterpolator();
   private renderRate = new RateMeter();
@@ -140,6 +142,8 @@ export class RoomRenderer {
     // Capture phase: runs before the orbit controls, so dragging a test avatar does not also orbit the view.
     this.canvas.addEventListener("pointerdown", this.testPointerDown, true);
     this.canvas.addEventListener("pointermove", this.testPointerMove);
+    this.canvas.addEventListener("pointercancel", this.endDrag);
+    this.canvas.addEventListener("lostpointercapture", this.endDrag);
     this.canvas.addEventListener("pointerup", this.pointerUp);
     this.canvas.addEventListener("click", this.lock);
     document.addEventListener("pointerlockchange", this.unlock);
@@ -258,6 +262,8 @@ export class RoomRenderer {
     if (now - this.adaptiveTime > 4000 && this.mesh) {
       const ratio = this.renderer.getPixelRatio();
       if (this.frameTime > 28 && ratio > 0.6) { this.renderer.setPixelRatio(Math.max(0.6, ratio * 0.85)); this.spark.lodSplatScale = Math.max(0.3, this.spark.lodSplatScale * 0.85); this.resize(); }
+      // Fast again (a passing hitch, a hidden panel): win the detail back step by step; the gap to 28 ms keeps it from flapping.
+      else if (this.frameTime < 14 && ratio < Math.min(devicePixelRatio, 1.5)) { this.renderer.setPixelRatio(Math.min(Math.min(devicePixelRatio, 1.5), ratio / 0.85)); this.spark.lodSplatScale = Math.min(1, this.spark.lodSplatScale / 0.85); this.resize(); }
       this.adaptiveTime = now;
     }
     if (!this.disposed && !this.paused && this.frame === undefined) this.frame = requestAnimationFrame(this.tick);
@@ -265,7 +271,7 @@ export class RoomRenderer {
   async load(manifest: RoomManifest) {
     const generation = ++this.generation;
     this.abort.abort(); this.abort = new AbortController();
-    this.inspect(); this.clear();
+    this.inspect(); this.clear(); this.occupancy = undefined;
     this.manifest = manifest;
     this.calibration = calibrationFromManifest(manifest);
     this.root.matrix.copy(previewTransform(this.calibration, manifest)); this.root.matrixAutoUpdate = false;
@@ -510,9 +516,10 @@ export class RoomRenderer {
   }
   /** Test mode: clicks on the floor place or move test avatars instead of picking calibration points. Off removes them all. */
   setTestMode(on: boolean) {
-    this.testMode = on; this.dragging = undefined;
+    if (this.disposed) return;
+    this.testMode = on; this.endDrag();
     this.canvas.style.cursor = on || this.tool !== "review" ? "crosshair" : "grab";
-    if (!on) this.setTestAvatars([]);
+    if (!on) this.setTestAvatars([]); else this.walkable();
   }
   setTestSelection(id: string) {
     this.testSelected = id;
@@ -520,10 +527,11 @@ export class RoomRenderer {
   }
   /** Brings the placed test avatars in line with `specs`: new ones appear, missing ones go, changed ones move or switch clip. */
   setTestAvatars(specs: TestAvatarSpec[]) {
+    if (this.disposed) return;
     const wanted = new Set(specs.map(spec => spec.id));
     for (const id of [...this.testAvatars.keys()]) if (!wanted.has(id)) this.removeTestAvatar(id);
     const n = this.manifest?.navigation;
-    if (!n || this.disposed) return;
+    if (!n) return;
     for (const spec of specs) {
       const state = this.testAvatars.get(spec.id);
       if (!state) {
@@ -585,26 +593,42 @@ export class RoomRenderer {
   }
   /** Yaw that makes an avatar at (x, z) face the viewer (avatars face +z at yaw 0). */
   facingCamera(x: number, z: number) { return Math.atan2(this.camera.position.x - x, this.camera.position.z - z); }
-  /** Why a person cannot stand at (x, z), or "" when they can: outside the walking area, in an obstacle box, under furniture. */
-  testSpot(x: number, z: number): string {
+  /** World positions of an imported PLY's splat centres (the splat library keeps none it could enumerate). */
+  private plyWorldCentres() {
+    if (!this.mesh || !this.plyCloud) return;
+    const source = this.plyCloud.centres, world = new Float32Array(source.length), centre = new THREE.Vector3(), toWorld = this.mesh.matrixWorld;
+    for (let k = 0; k + 2 < source.length; k += 3) { centre.set(source[k], source[k + 1], source[k + 2]).applyMatrix4(toWorld); world[k] = centre.x; world[k + 1] = centre.y; world[k + 2] = centre.z; }
+    return world;
+  }
+  /** The room's occupancy grid: from the collision mesh, or from splat columns in the walking band for an imported PLY. */
+  private walkable() {
     const n = this.manifest?.navigation;
-    if (!n || !this.manifest?.ready) return "Finish the room setup (floor and walking area) before placing avatars.";
-    if (!insideBoundary(n.boundary, x, z)) return "That spot is outside the room's walking area. Click open floor inside the room.";
-    if (n.obstacles.some(box => Math.abs(x - box.center[0]) <= box.size[0] / 2 && Math.abs(z - box.center[2]) <= box.size[2] / 2)) return "An obstacle stands there. Click open floor.";
-    // Looking down from head height: a surface higher than 30 cm above the floor is furniture, not floor.
-    if (this.collision && new THREE.Raycaster(new THREE.Vector3(x, n.floorY + 1.9, z), new THREE.Vector3(0, -1, 0), 0, 1.6).intersectObject(this.collision, true).length) return "Furniture stands there. Click open floor.";
-    return "";
+    if (this.occupancy || !n || !this.manifest?.ready) return this.occupancy;
+    this.scene.updateMatrixWorld(true);
+    const triangles: number[] = [], v = new THREE.Vector3();
+    this.collision?.traverse(object => {
+      if (!(object instanceof THREE.Mesh)) return;
+      const positions = object.geometry.getAttribute("position"), index = object.geometry.index, count = index ? index.count : positions.count;
+      for (let k = 0; k < count; k++) { v.fromBufferAttribute(positions, index ? index.getX(k) : k).applyMatrix4(object.matrixWorld); triangles.push(v.x, v.y, v.z); }
+    });
+    const world = this.collision ? undefined : this.plyWorldCentres();
+    this.occupancy = buildOccupancy(n, triangles, world && obstacleRuns(world, n.floorY, 0.1, WALK_CLEARANCE, n.capsuleHeight), 0.1, 0.1, [WALK_CLEARANCE, Math.max(WALK_CLEARANCE + 0.1, n.capsuleHeight)]);
+    return this.occupancy;
   }
-  /** Free floor ahead of (x, z) in direction `yaw`, keeping a body's half-width from anything in the way (at most 1.5 m). */
-  private freeLength(x: number, z: number, yaw: number) {
-    const dx = Math.sin(yaw), dz = Math.cos(yaw);
-    for (let step = 1; step <= 10; step++) { const ahead = step * 0.15 + 0.25; if (this.testSpot(x + dx * ahead, z + dz * ahead)) return (step - 1) * 0.15; }
-    return 1.5;
+  /** Why a person cannot stand at (x, z), or "" when they can: outside the walking area, in an obstacle box, in furniture. */
+  testSpot(x: number, z: number): string {
+    const grid = this.walkable();
+    if (!grid) return "Finish the room setup (floor and walking area) before placing avatars.";
+    const cell = occupancyAt(grid, x, z);
+    return cell === OUTSIDE ? "That spot is outside the room's walking area. Click open floor inside the room."
+      : cell === OBSTACLE ? "An obstacle stands there. Click open floor."
+      : cell === FURNITURE ? "Furniture or a wall stands there. Click open floor." : "";
   }
-  /** Direction (relative to the facing) and length of a back-and-forth walk: ahead if a metre is free, else the freest side. */
+  /** Direction (relative to the facing) and length of a back-and-forth walk: ahead if a metre is free, else the freest side. Grid lookups only. */
   private walkRoute(x: number, z: number, yaw: number) {
+    const grid = this.walkable();
     let best = { turn: 0, length: 0 };
-    for (const turn of [0, Math.PI, Math.PI / 2, -Math.PI / 2]) { const length = this.freeLength(x, z, yaw + turn); if (length > best.length) best = { turn, length }; if (length >= 1) break; }
+    if (grid) for (const turn of [0, Math.PI, Math.PI / 2, -Math.PI / 2]) { const length = freeLength(grid, x, z, yaw + turn); if (length > best.length) best = { turn, length }; if (length >= 1) break; }
     return best;
   }
   private pointerRay(e: { clientX: number; clientY: number }) {
@@ -617,11 +641,13 @@ export class RoomRenderer {
     return this.pointerRay(e).ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -n.floorY), new THREE.Vector3()) ?? undefined;
   }
   private testAvatarAt(e: { clientX: number; clientY: number }) {
-    const ray = this.pointerRay(e).ray;
+    const caster = this.pointerRay(e), ray = caster.ray;
+    // Avatars behind a wall or furniture are not picked through it (one raycast per press, never per frame).
+    const wall = this.testAvatars.size && this.collision ? caster.intersectObject(this.collision, true)[0]?.distance ?? Infinity : Infinity;
     let found = "", nearest = 0.3 ** 2;
     for (const [id, state] of this.testAvatars) {
-      const foot = state.group.position, distance = ray.distanceSqToSegment(foot, foot.clone().add(new THREE.Vector3(0, 1.75, 0)));
-      if (distance < nearest) { nearest = distance; found = id; }
+      const foot = state.group.position, closest = new THREE.Vector3(), distance = ray.distanceSqToSegment(foot, foot.clone().add(new THREE.Vector3(0, 1.75, 0)), closest);
+      if (distance < nearest && closest.distanceTo(ray.origin) < wall + 0.3) { nearest = distance; found = id; }
     }
     return found;
   }
@@ -638,14 +664,16 @@ export class RoomRenderer {
     drag.moved = true; drag.x = spot.x; drag.z = spot.z;
     state.group.position.set(spot.x, state.group.position.y, spot.z);
   };
-  private testPointerUp(e: PointerEvent, down?: { x: number; y: number }) {
+  /** Ends a drag (pointer released, cancelled or capture lost): keeps the last valid spot and gives the view back to orbiting. */
+  private endDrag = () => {
     const drag = this.dragging;
-    if (drag) {
-      this.dragging = undefined; this.controls.enabled = !this.paused;
-      const state = this.testAvatars.get(drag.id);
-      if (drag.moved && state) { state.player?.place(drag.x, drag.z, state.spec.yaw); this.onTestMoved?.(drag.id, drag.x, drag.z); }
-      return;
-    }
+    if (!drag) return;
+    this.dragging = undefined; this.controls.enabled = !this.paused && !this.walking;
+    const state = this.testAvatars.get(drag.id);
+    if (drag.moved && state) { state.player?.place(drag.x, drag.z, state.spec.yaw); this.onTestMoved?.(drag.id, drag.x, drag.z); }
+  };
+  private testPointerUp(e: PointerEvent, down?: { x: number; y: number }) {
+    if (this.dragging) { this.endDrag(); return; }
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
     const spot = this.floorAt(e);
     if (!spot) { this.onStatus?.("Point at the floor to place an avatar. Top view makes it easy."); return; }
@@ -864,11 +892,10 @@ export class RoomRenderer {
     this.scene.updateMatrixWorld(true);
     // An imported PLY has no collision mesh: whatever stands in the walking band (furniture, walls) blocks, read off the
     // splats as 10 cm columns; the walking body starts above the floor clutter anyway.
-    if (!this.collision && this.mesh && this.plyCloud) {
-      const source = this.plyCloud.centres, world = new Float32Array(source.length), centre = new THREE.Vector3(), toWorld = this.mesh.matrixWorld;
-      for (let k = 0; k + 2 < source.length; k += 3) { centre.set(source[k], source[k + 1], source[k + 2]).applyMatrix4(toWorld); world[k] = centre.x; world[k + 1] = centre.y; world[k + 2] = centre.z; }
+    const centres = this.collision ? undefined : this.plyWorldCentres();
+    if (centres) {
       const size = 0.1, from = WALK_CLEARANCE, to = n.capsuleHeight;
-      for (const [x, z, cells] of obstacleRuns(world, n.floorY, size, from, to))
+      for (const [x, z, cells] of obstacleRuns(centres, n.floorY, size, from, to))
         this.world.createCollider(RAPIER.ColliderDesc.cuboid(cells * size / 2, (to - from) / 2, size / 2).setTranslation(x + cells * size / 2, n.floorY + (from + to) / 2, z + size / 2));
     }
     this.collision?.traverse(object => {
@@ -936,7 +963,7 @@ export class RoomRenderer {
     this.avatarAbort.abort();
     if (this.disposed) return;
     this.disposed = true; ++this.generation; this.abort.abort(); this.inspect(); this.stopRendering(); this.observer.disconnect(); this.controls.removeEventListener("start", this.orbitStart); this.controls.removeEventListener("end", this.orbitEnd); this.controls.dispose();
-    this.canvas.removeEventListener("pointerdown", this.pointerDown); this.canvas.removeEventListener("pointerdown", this.testPointerDown, true); this.canvas.removeEventListener("pointermove", this.testPointerMove); this.canvas.removeEventListener("pointerup", this.pointerUp); this.canvas.removeEventListener("click", this.lock);
+    this.canvas.removeEventListener("pointerdown", this.pointerDown); this.canvas.removeEventListener("pointerdown", this.testPointerDown, true); this.canvas.removeEventListener("pointermove", this.testPointerMove); this.canvas.removeEventListener("pointercancel", this.endDrag); this.canvas.removeEventListener("lostpointercapture", this.endDrag); this.canvas.removeEventListener("pointerup", this.pointerUp); this.canvas.removeEventListener("click", this.lock);
     document.removeEventListener("pointerlockchange", this.unlock); document.removeEventListener("pointerlockerror", this.lockError); document.removeEventListener("mousemove", this.mouse);
     window.removeEventListener("keydown", this.keyDown); window.removeEventListener("keyup", this.keyUp); window.removeEventListener("blur", this.blur); document.removeEventListener("visibilitychange", this.visibility);
     this.canvas.remove();

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Vector3 } from "three";
 import { GaussianRig, type RigData } from "./rig";
-import { blendPoses, clipFrame, clipPeriod, ClipPlayer, CLIPS, nextRandomClip, quaternion, seededRandom, wrapAngle, type ClipName } from "./clips";
+import { BLEND_TURN_RATE, blendPoses, clipFrame, clipPeriod, ClipPlayer, CLIPS, nextRandomClip, quaternion, seededRandom, wrapAngle, type ClipName } from "./clips";
 
 // SMPL-24 hierarchy in a T-pose: y up, facing +z, x = the person's left (as rig.py exports).
 const names = ["pelvis", "left_hip", "right_hip", "spine1", "left_knee", "right_knee", "spine2", "left_ankle", "right_ankle",
@@ -135,5 +135,33 @@ describe("blending", () => {
     expect(sameRotation(mid, wave)).toBeLessThan(sameRotation(done, wave));
     expect(sameRotation(done, wave)).toBeCloseTo(1, 6);
     expect(start.yaw).toBeCloseTo(0.5, 6); expect(start.x).toBe(0);
+  });
+
+  it("switching the random loop off plays the clip the menu shows again", () => {
+    const settings = { clip: "wave" as ClipName, random: true, min: 1, max: 1 };
+    const player = new ClipPlayer(data, settings, { x: 0, z: 0, yaw: 0 }, { random: seededRandom(1) });
+    player.update(1.5);
+    expect(player.clip).not.toBe("wave");
+    player.configure({ ...settings, random: false });
+    expect(player.clip).toBe("wave");
+    player.update(30);
+    expect(player.clip).toBe("wave");
+  });
+
+  it("an interrupted cross-fade continues from the pose on screen, and a far turn is not a snap", () => {
+    const player = new ClipPlayer(data, { clip: "idle", random: false, min: 2, max: 5 }, { x: 0, z: 0, yaw: 0 }, { route: () => ({ turn: Math.PI, length: 1 }) });
+    player.update(1);
+    player.configure({ clip: "sit", random: false, min: 2, max: 5 });
+    const shown = player.update(0.2);
+    player.configure({ clip: "wave", random: false, min: 2, max: 5 });
+    const next = player.update(0);
+    shown.angles.forEach((angles, i) => expect(sameRotation(angles, next.angles[i])).toBeCloseTo(1, 6));
+    // The walk sets off backwards: the facing turns at most BLEND_TURN_RATE, about a second for a half turn.
+    player.update(1);
+    player.configure({ clip: "walk-path", random: false, min: 2, max: 5 });
+    let last = player.update(0).yaw, largest = 0;
+    for (let i = 0; i < 61; i++) { const yaw = player.update(1 / 60).yaw; largest = Math.max(largest, Math.abs(wrapAngle(yaw - last))); last = yaw; }
+    expect(largest).toBeLessThan(BLEND_TURN_RATE * 1.6 / 60);
+    expect(Math.abs(wrapAngle(last - Math.PI))).toBeLessThan(0.05);
   });
 });
