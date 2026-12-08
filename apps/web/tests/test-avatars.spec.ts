@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { reconstructedRoom } from "./room-fixture";
+import { collisionGlb, reconstructedRoom } from "./room-fixture";
 import { defaultAvatar } from "./rig-fixture";
 
 test("test mode places an animated avatar on the floor, switches and loops its animations and removes it", async ({ page }) => {
@@ -47,6 +47,23 @@ test("test mode places an animated avatar on the floor, switches and loops its a
   await expect(page.getByRole("complementary", { name: "Test avatars" })).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem("room-test-avatars:legacy-reconstructed"))).toBeNull();
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a click on a table top is refused instead of placing the avatar on the floor under it", async ({ page }) => {
+  // A 2 × 2 m table top 0.75 m high in the middle of the room.
+  await reconstructedRoom(page, undefined, undefined, collisionGlb([[-5, -5, 5, 5, 0], [-1, -1, 1, 1, 0.75]]));
+  await defaultAvatar(page);
+  await page.goto("/#room-viewer?job=legacy-reconstructed");
+  await page.getByRole("button", { name: "Test avatars", exact: true }).click({ timeout: 15000 });
+  const panel = page.getByRole("complementary", { name: "Test avatars" });
+  await page.getByRole("button", { name: "Top view" }).click();
+  const box = (await page.getByLabel("Interactive room").boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(page.locator(".room-explorer-status")).toContainText("Furniture or a wall stands there");
+  await expect(panel.getByRole("list", { name: "Placed test avatars" })).toHaveCount(0);
+  // Beside the table, on open floor, it is placed.
+  await page.mouse.click(box.x + box.width / 2 + 150, box.y + box.height / 2);
+  await expect(panel.getByRole("list", { name: "Placed test avatars" }).getByRole("button")).toHaveCount(1);
 });
 
 test("saved test avatars of an older room setup or off the open floor are not restored", async ({ page }) => {

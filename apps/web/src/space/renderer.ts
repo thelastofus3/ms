@@ -14,7 +14,7 @@ import type { BodyPose } from "./tracking/types";
 import { describeRoom, obstacleRuns, readGaussianPly, type RoomShape } from "./plyRoom";
 import { PoseInterpolator, RateMeter, type DisplayMode } from "./tracking/interpolation";
 import { ClipPlayer, clipLabel, type ClipName, type PlayerSettings } from "../gaussian/clips";
-import { buildOccupancy, freeLength, FURNITURE, OBSTACLE, type Occupancy, occupancyAt, OUTSIDE } from "./occupancy";
+import { buildOccupancy, freeLength, FURNITURE, OBSTACLE, type Occupancy, occupancyAt, OUTSIDE, rayToFloor, sightBlocked } from "./occupancy";
 
 /** A mirrored body pose older than this falls back to the walk/idle animation. */
 // Long enough to bridge a missed frame at two analysed frames a second; at 0.7 s the avatar kept dropping back to its idle animation.
@@ -255,7 +255,14 @@ export class RoomRenderer {
         if (marker.avatar) this.animateAvatar(marker, elapsed);
       }
     }
-    if (this.testAvatars.size) for (const state of this.testAvatars.values()) if (state.player) this.animateTest(state, elapsed);
+    if (this.testAvatars.size) {
+      // A ring is drawn over everything (it must show on a dark floor), so it is hidden where furniture stands in front of it.
+      const grid = this.occupancy;
+      for (const state of this.testAvatars.values()) {
+        if (state.player) this.animateTest(state, elapsed);
+        if (grid) state.ring.visible = !sightBlocked(grid, this.camera.position, state.group.position);
+      }
+    }
     this.renderer.render(this.scene, this.camera);
     this.renderRate.tick(now);
     this.frameTime = this.frameTime * 0.97 + elapsed * 1000 * 0.03;
@@ -612,7 +619,7 @@ export class RoomRenderer {
       for (let k = 0; k < count; k++) { v.fromBufferAttribute(positions, index ? index.getX(k) : k).applyMatrix4(object.matrixWorld); triangles.push(v.x, v.y, v.z); }
     });
     const world = this.collision ? undefined : this.plyWorldCentres();
-    this.occupancy = buildOccupancy(n, triangles, world && obstacleRuns(world, n.floorY, 0.1, WALK_CLEARANCE, n.capsuleHeight), 0.1, 0.1, [WALK_CLEARANCE, Math.max(WALK_CLEARANCE + 0.1, n.capsuleHeight)]);
+    this.occupancy = buildOccupancy(n, triangles, world && obstacleRuns(world, n.floorY, 0.1, WALK_CLEARANCE, n.capsuleHeight), 0.1, 0.1, [WALK_CLEARANCE, Math.max(WALK_CLEARANCE + 0.1, n.capsuleHeight)], world);
     return this.occupancy;
   }
   /** Why a person cannot stand at (x, z), or "" when they can: outside the walking area, in an obstacle box, in furniture. */
@@ -636,9 +643,21 @@ export class RoomRenderer {
     ray.setFromCamera(new THREE.Vector2((e.clientX - rect.left) / rect.width * 2 - 1, -(e.clientY - rect.top) / rect.height * 2 + 1), this.camera);
     return ray;
   }
-  private floorAt(e: { clientX: number; clientY: number }) {
+  /**
+   * Where the pointer's ray first meets the room on its way to the floor. A table top or a wall in front of the floor stops
+   * it (`blocked`): the avatar is not put on the floor behind or under them. `precise` (a click) asks the collision mesh;
+   * a drag, and an imported PLY without one, the occupancy grid.
+   */
+  private floorAt(e: { clientX: number; clientY: number }, precise = false): { x: number; z: number; blocked: boolean } | undefined {
     const n = this.manifest?.navigation; if (!n) return;
-    return this.pointerRay(e).ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -n.floorY), new THREE.Vector3()) ?? undefined;
+    const caster = this.pointerRay(e), plane = caster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -n.floorY), new THREE.Vector3()) ?? undefined;
+    if (precise && this.collision) {
+      const hit = caster.intersectObject(this.collision, true)[0];
+      if (hit && (!plane || hit.distance < caster.ray.origin.distanceTo(plane) - 0.02)) return { x: hit.point.x, z: hit.point.z, blocked: hit.point.y > n.floorY + WALK_CLEARANCE };
+      return plane && { x: plane.x, z: plane.z, blocked: false };
+    }
+    const grid = this.walkable();
+    return grid ? rayToFloor(grid, caster.ray.origin, caster.ray.direction) : plane && { x: plane.x, z: plane.z, blocked: false };
   }
   private testAvatarAt(e: { clientX: number; clientY: number }) {
     const caster = this.pointerRay(e), ray = caster.ray;
@@ -660,7 +679,7 @@ export class RoomRenderer {
   };
   private testPointerMove = (e: PointerEvent) => {
     const drag = this.dragging, state = drag && this.testAvatars.get(drag.id), spot = state && this.floorAt(e);
-    if (!drag || !state || !spot || this.testSpot(spot.x, spot.z)) return;
+    if (!drag || !state || !spot || spot.blocked || this.testSpot(spot.x, spot.z)) return;
     drag.moved = true; drag.x = spot.x; drag.z = spot.z;
     state.group.position.set(spot.x, state.group.position.y, spot.z);
   };
@@ -675,9 +694,9 @@ export class RoomRenderer {
   private testPointerUp(e: PointerEvent, down?: { x: number; y: number }) {
     if (this.dragging) { this.endDrag(); return; }
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
-    const spot = this.floorAt(e);
+    const spot = this.floorAt(e, true);
     if (!spot) { this.onStatus?.("Point at the floor to place an avatar. Top view makes it easy."); return; }
-    const problem = this.testSpot(spot.x, spot.z);
+    const problem = spot.blocked ? "Furniture or a wall stands there. Click open floor." : this.testSpot(spot.x, spot.z);
     if (problem) { this.onStatus?.(problem); return; }
     this.onTestPick?.({ x: spot.x, z: spot.z, yaw: this.facingCamera(spot.x, spot.z) });
   }
