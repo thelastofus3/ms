@@ -63,14 +63,20 @@ class Models:
         torch.hub.set_dir(str(weights["aliked"].parent.parent))
         self.torch, self.load_image, self.device = torch, load_image, torch.device(device_name(torch))
         self.extractor = ALIKED(max_num_keypoints=map_cache.ALIKED_KEYPOINTS).eval().to(self.device)
+        # The camera frame keeps its strongest keypoints, not those above ALIKED's 0.2 score: a dim 1280x720 LHC camera frame at the
+        # processor's 512 px gave 138 keypoints, top-k 2048 (2026-12-10). Room views keep the cached threshold features.
+        self.query_extractor = query_extractor(ALIKED, self.device)
         self.matcher = LightGlue(features="aliked", flash=False).eval().to(self.device)
         MODEL_LOADS += 1
         LOGGER.info("Camera localizer models loaded (ALIKED + LightGlue on %s, %s CPU threads)", self.device, threads)
 
-    def features(self, path):
+    def features(self, path, extractor=None):
         # The extractor works at aliked_resize() (1024 px; 512 on the processor fallback), keypoints come back in the frame's own pixels.
         with self.torch.inference_mode():
-            return self.extractor.extract(self.load_image(path).to(self.device), resize=map_cache.aliked_resize())
+            return (extractor or self.extractor).extract(self.load_image(path).to(self.device), resize=map_cache.aliked_resize())
+
+    def query(self, path):
+        return self.features(path, self.query_extractor)
 
     def extract(self, path):
         features = self.features(path)
@@ -83,6 +89,11 @@ class Models:
                      "image_size": torch.from_numpy(np.asarray(size, np.float32))[None].to(self.device)}
         with torch.inference_mode():
             return self.matcher({"image0": query, "image1": reference})["matches"][0].cpu().numpy()
+
+
+def query_extractor(aliked, device):
+    """ALIKED for the camera frame: top-k mode (detection_threshold 0) keeps ALIKED_KEYPOINTS keypoints whatever the contrast."""
+    return aliked(max_num_keypoints=map_cache.ALIKED_KEYPOINTS, detection_threshold=0.).eval().to(device)
 
 
 def default_threads():
@@ -417,7 +428,7 @@ class Engine:
         if self.inline:
             import gc
             gc.collect()
-        query = self.models.features(frame)
+        query = self.models.query(frame)
         query_pixels = query["keypoints"][0].cpu().numpy()
         scale = float(np.linalg.norm(np.asarray(manifest["worldFromReconstruction"], dtype=float).reshape(4, 4, order="F")[:3, 0]))
         names = self.learned_order(cache, counts, ranked)

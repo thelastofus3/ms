@@ -136,6 +136,21 @@ class EngineTests(unittest.TestCase):
             self.localize(lease)
         self.assertEqual(caught.exception.code, "WORKER_TIMEOUT")
 
+    def test_the_camera_frame_keeps_its_strongest_keypoints_whatever_the_contrast(self):
+        made = []
+
+        class Aliked:
+            def __init__(self, **conf):
+                made.append(conf)
+
+            def eval(self):
+                return self
+
+            def to(self, device):
+                return self
+        localizer_engine.query_extractor(Aliked, "cpu")
+        self.assertEqual(made, [{"max_num_keypoints": map_cache.ALIKED_KEYPOINTS, "detection_threshold": 0.}])
+
     def test_models_load_once_across_requests(self):
         FakeModels.loads = 0
         with patch.object(localizer_engine, "Models", FakeModels):
