@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ERROR_CODES, STATUSES, alignmentStatus, clientDeadline, errorText, failureText, formatAge, formatTimings, overlayMarks, statusLabel } from "./alignmentStatus";
+import { ERROR_CODES, STATUSES, alignmentStatus, clientDeadline, errorText, failureText, formatAge, formatTimings, overlayMarks, processorNotice, sameAlignmentTarget, statusLabel } from "./alignmentStatus";
 
 describe("alignment error codes", () => {
   it("gives every contract and extra code its own title and action", () => {
-    expect(ERROR_CODES).toEqual(["NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE", "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR", "GPU_BUSY"]);
+    expect(ERROR_CODES).toEqual(["NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE", "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR", "GPU_BUSY", "SERVER_BUSY"]);
+    expect(errorText("SERVER_BUSY").action).toMatch(/processor/);
     expect(alignmentStatus({ state: "FAILED", stage: "failed", errorCode: "GPU_BUSY" })).toBe("failed");
     expect(errorText("GPU_BUSY").action).toMatch(/floor points/);
     const texts = ERROR_CODES.map(errorText);
@@ -68,5 +69,25 @@ describe("match overlay", () => {
     expect(marks[0]).toMatchObject({ x: 640, y: 180, projectedX: 640 });
     expect(marks[0].projectedY).toBeCloseTo(187.2); expect(marks[0].error).toBeCloseTo(7.2);
     expect(overlayMarks(undefined, 10, 10)).toEqual([]);
+  });
+});
+
+describe("processor fallback and the room's running alignment", () => {
+  it("says when the server aligns on its processor and how long it may take", () => {
+    const now = Date.parse("2026-12-10T10:00:00Z");
+    expect(processorNotice({ progress: { device: "cpu" }, deadlineAt: "2026-12-10T10:18:30Z" }, now)).toMatch(/server processor because the graphics card is busy — can take up to ~19 min/);
+    expect(processorNotice({ device: "cpu", deadlineAt: null }, now)).toMatch(/^Running on the server processor because the graphics card is busy\./);
+    expect(processorNotice({ progress: {}, deadlineAt: "2026-12-10T10:05:00Z" }, now)).toBeNull();
+    expect(processorNotice(null, now)).toBeNull();
+  });
+  it("follows a running alignment only when it is this camera's", () => {
+    const active = { cameraId: "c1", name: "Desk", imageWidth: 1280, imageHeight: 720 };
+    expect(sameAlignmentTarget(active, { cameraId: "c1", name: "Other name", width: 1280, height: 720 })).toBe(true);
+    expect(sameAlignmentTarget(active, { cameraId: "c2", name: "Desk", width: 1280, height: 720 })).toBe(false);
+    expect(sameAlignmentTarget(active, { cameraId: "c1", name: "Desk", width: 640, height: 480 })).toBe(false);
+    expect(sameAlignmentTarget(active, { cameraId: "c1", name: "Desk", width: 640, height: 480, anySize: true })).toBe(true);
+    const fresh = { cameraId: null, name: "Room camera", imageWidth: 640, imageHeight: 480 };
+    expect(sameAlignmentTarget(fresh, { cameraId: null, name: " Room camera ", width: 640, height: 480 })).toBe(true);
+    expect(sameAlignmentTarget(fresh, { cameraId: null, name: "Second camera", width: 640, height: 480 })).toBe(false);
   });
 });

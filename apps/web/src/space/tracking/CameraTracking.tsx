@@ -14,7 +14,7 @@ import { SharedPeople } from "./fusion";
 import { faceEngine } from "./faces";
 import { FaceIdentifier, MIN_FACE_PIXELS } from "./identity";
 import { gallery, headCrop, useFaceGallery, useRecognitionEnabled } from "./recognition";
-import { ALIGNMENT_STEPS as alignmentSteps, clientDeadline, errorText, failureText, overlayMarks, stageLabel as alignmentStageLabel } from "./alignmentStatus";
+import { ALIGNMENT_STEPS as alignmentSteps, clientDeadline, errorText, failureText, overlayMarks, processorNotice, sameAlignmentTarget, stageLabel as alignmentStageLabel, statusLabel, alignmentStatus } from "./alignmentStatus";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import * as lhcApi from "./lhc";
 import { LhcSnapshotSource, openBrowserSource, type TrackingInput, type VideoSource } from "./videoSource";
@@ -94,6 +94,8 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const [detectionHealth, setDetectionHealth] = useState<DetectorHealth | null>(null);
   const [feetVisible, setFeetVisible] = useState(false);
   const [alignment, setAlignment] = useState<trackingApi.CameraAlignment | null>(null), [alignmentBusy, setAlignmentBusy] = useState(false);
+  /** An alignment of this room started elsewhere (another camera slot or tab, or before a reload): shown with its progress and a Cancel button. */
+  const [otherAlignment, setOtherAlignment] = useState<trackingApi.CameraAlignment | null>(null), otherRunning = !!otherAlignment;
   const [positionMessage, setPositionMessage] = useState("");
   const matchCanvas = useRef<HTMLCanvasElement>(null), [matchOverlay, setMatchOverlay] = useState(false);
   const [progressClock, setProgressClock] = useState(Date.now());
@@ -105,17 +107,37 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
   const autoLocate = scene?.sourceType !== "gaussian-ply" && localizer, autoLocateRef = useRef(autoLocate);
   autoLocateRef.current = autoLocate;
   useEffect(() => {
-    if (!alignmentBusy && !cameraRunning && !(retryAt > Date.now()) && !(saveRetryAt > Date.now())) return;
+    if (!alignmentBusy && !otherRunning && !cameraRunning && !(retryAt > Date.now()) && !(saveRetryAt > Date.now())) return;
     setProgressClock(Date.now());
     const timer = setInterval(() => setProgressClock(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [alignmentBusy, cameraRunning, retryAt, saveRetryAt]);
+  }, [alignmentBusy, otherRunning, cameraRunning, retryAt, saveRetryAt]);
+  // One alignment runs per room: one already running when this camera opens (another slot or tab, a reload) is shown, not hidden
+  // behind a confusing "already running" refusal on the next click.
+  useEffect(() => {
+    if (!jobId || !autoLocate) return;
+    let live = true;
+    void trackingApi.activeAlignment(jobId).then(active => { if (live && active && alignmentOperation.current?.id !== active.id) setOtherAlignment(active); }, () => {});
+    return () => { live = false; };
+  }, [jobId, autoLocate]);
+  useEffect(() => {
+    if (!otherAlignment) return;
+    const timer = setTimeout(() => void trackingApi.alignment(jobId, otherAlignment.id).then(value => {
+      if (mounted.current) setOtherAlignment(value.state === "QUEUED" || value.state === "RUNNING" ? value : null);
+    }, () => { if (mounted.current) setOtherAlignment(null); }), 2000);
+    return () => clearTimeout(timer);
+  }, [otherAlignment, jobId]);
+  const cancelOtherAlignment = (value: trackingApi.CameraAlignment) => {
+    setOtherAlignment(null);
+    void trackingApi.cancelAlignment(jobId, value.id).then(() => setStatus("The other camera alignment was cancelled. You can locate this camera now."), e => setError(message(e)));
+  };
   const alignmentStep = alignment ? alignmentSteps.indexOf(alignment.stage) : -1;
   const alignmentElapsed = alignment ? Math.max(0, (progressClock - Date.parse(alignment.createdAt)) / 1000) : 0;
   const stageElapsed = alignment?.progress?.startedAt ? Math.max(0, (progressClock - alignment.progress.startedAt) / 1000) : 0;
   const measuredProgress = alignment?.progress;
   // Waiting for the server's graphics card (LHC) is reported as 0 / 1 "graphics card": show what it waits for, not a count or percentage.
-  const gpuWait = measuredProgress?.unit === "graphics card", countedProgress = !gpuWait && !!measuredProgress?.total && measuredProgress.completed !== undefined;
+  const gpuWait = measuredProgress?.unit === "graphics card" || measuredProgress?.unit === "processor", countedProgress = !gpuWait && !!measuredProgress?.total && measuredProgress.completed !== undefined;
+  const processorText = processorNotice(alignment, progressClock);
   const alignmentPercent = !gpuWait && measuredProgress?.percent != null && Number.isFinite(measuredProgress.percent) ? Math.max(0, Math.min(100, measuredProgress.percent)) : undefined;
   const viewerPositionMessage = alignmentBusy ? `${alignmentStep >= 0 ? `Camera alignment · Step ${alignmentStep + 1} of ${alignmentSteps.length}` : "Camera alignment"} · ${alignmentStageLabel(alignment?.stage || "Sending camera frame")} · ${duration(alignmentElapsed)} elapsed${countedProgress ? ` · ${measuredProgress!.completed}/${measuredProgress!.total} ${measuredProgress!.unit}${alignmentPercent !== undefined ? ` (${alignmentPercent.toFixed(0)}%)` : ""}` : gpuWait && measuredProgress?.activity ? ` · ${measuredProgress.activity}` : ""}` : positionMessage;
   const [status, setStatus] = useState("Loading your saved room..."), [error, setError] = useState(""), [roomLoading, setRoomLoading] = useState(true), [collision, setCollision] = useState(false);
@@ -463,7 +485,20 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
     let applied = false;
     try {
       const sentAt = Date.now();
-      let result = await create(operation.abort.signal);
+      let result: trackingApi.CameraAlignment;
+      try { result = await create(operation.abort.signal); setOtherAlignment(null); }
+      catch (e) {
+        // One alignment per room: when it is this camera's (a second click, a reload), follow it; otherwise show it with Cancel.
+        if ((e as { code?: unknown } | null)?.code !== "ALIGNMENT_RUNNING") throw e;
+        const active = await trackingApi.activeAlignment(jobId, operation.abort.signal);
+        if (!active) throw e;
+        if (!sameAlignmentTarget(active, { cameraId: operation.cameraId, name, width, height, anySize: !!lhc })) {
+          setOtherAlignment(active);
+          throw new AlignmentFailure(null, `Another camera alignment is already running in this room (${active.name || "another camera"}). Wait for it to finish or cancel it, then locate this camera.`);
+        }
+        result = active; setOtherAlignment(null);
+        setStatus("Following the alignment of this camera that is already running.");
+      }
       operation.id = result.id;
       operation.terminal = ["FAILED", "CANCELLED", "APPLIED"].includes(result.state);
       requireCurrent(); setAlignment(result); setPositionMessage(`Automatically locating camera: ${alignmentStageLabel(result.stage || result.state)}.`);
@@ -685,9 +720,10 @@ export function CameraTracking({ jobId, active = true, onState, controlRef, deck
         <p className="room-help">{size ? `${size.width} × ${size.height} · ` : ""}Live person detection runs in this browser. “Human detected” confirms recognition in the image; a calibrated camera provides room positions. Open viewer keeps this camera running.</p>
         {!autoLocate && scene && <div className="room-camera-auto-alignment" data-reason={scene.sourceType === "gaussian-ply" ? "ply" : "no-localizer"}><div className="room-camera-step-action"><div><h3>Locate this camera with four floor points</h3><p>{scene.sourceType === "gaussian-ply" ? "This room was imported as a PLY file, so there are no capture photos to match the camera image against." : "Automatic camera location is not available on this server."} Open manual camera calibration below, freeze a camera frame, then click the same four or more spots on the floor in the frame and in the room (rug corners, furniture feet, tile joints), spread across the floor. The camera's position is worked out from them, and people are placed in the room from then on.</p></div></div></div>}
         {autoLocate && <div className="room-camera-auto-alignment"><div className="room-camera-step-action"><div><h3>Automatically locate camera</h3><p>Keep the camera fixed and show static background from this reconstructed room. Once located, human positions start automatically.</p></div><button className="primary" disabled={!cameraRunning && !lhc || !!frozen || !scene || !name.trim() || alignmentBusy || saveBusy || starting || !!lhc && !lhcOnline || waitingRetry} onClick={() => void locateCamera()}>{alignmentBusy ? "Locating camera..." : waitingRetry ? `Retry in ${Math.ceil((retryAt - progressClock) / 1000)} s` : savedCamera?.geometry ? "Locate camera again" : "Automatically locate camera"}</button></div>
+          {otherAlignment && !alignmentBusy && <div className="room-alignment-other" role="status"><div><strong>Another camera alignment is running in this room{otherAlignment.name ? `: ${otherAlignment.name}` : ""}</strong><span>{statusLabel(alignmentStatus(otherAlignment))} · {duration(Math.max(0, (progressClock - Date.parse(otherAlignment.createdAt)) / 1000))} elapsed{otherAlignment.progress?.activity ? ` · ${otherAlignment.progress.activity}` : ""}</span>{processorNotice(otherAlignment, progressClock) && <span>{processorNotice(otherAlignment, progressClock)}</span>}<span>One camera is located at a time per room. Wait for it to finish, or cancel it to locate this camera now.</span></div><button onClick={() => cancelOtherAlignment(otherAlignment)}>Cancel that alignment</button></div>}
           {waitingRetry && !alignmentBusy && <p className="room-notice room-lhc-settling" role="status">The PTZ camera must stay in one position before it can be located: waiting {Math.ceil((retryAt - progressClock) / 1000)} s, then retry.</p>}
           <p className="room-alignment-privacy">{lhc ? "The room service takes fresh snapshots of this LHC camera itself and locates it from them; nothing is uploaded from this browser." : "Pressing this button sends one resized camera JPEG to the local room service for alignment. That temporary frame is deleted after processing or expiry. Continuous video frames are not uploaded."}</p>
-          {alignmentBusy && <div className="room-alignment-progress" role="status"><progress aria-label="Current camera alignment step" max={100} value={alignmentPercent} /><div><strong>{alignment?.state === "QUEUED" ? "Waiting for the camera localizer" : alignmentStep >= 0 ? `Step ${alignmentStep + 1} of ${alignmentSteps.length} · ${alignmentStageLabel(alignment?.stage || "")}` : "Locating camera in the room"}</strong><span>{alignment ? `${duration(alignmentElapsed)} elapsed${measuredProgress?.startedAt ? ` · ${duration(stageElapsed)} in this step` : ""}` : "Sending one camera frame"}</span>{countedProgress ? <span>{measuredProgress!.completed!.toLocaleString("en-US")} / {measuredProgress!.total!.toLocaleString("en-US")} {measuredProgress!.unit}{alignmentPercent !== undefined ? ` · ${alignmentPercent.toFixed(0)}% of this step` : ""}</span> : <span>{measuredProgress?.activity || "Processing this step; its percentage is not available."}</span>}{alignment && alignmentElapsed > 20 && <span>Keep the camera fixed. You can stay on this page while background matching runs.</span>}</div><button onClick={() => stopAlignment(true)}>Stop alignment</button><ol className="room-alignment-steps" aria-label="Camera alignment steps">{alignmentSteps.map((step, index) => <li key={step} data-state={index < alignmentStep ? "done" : index === alignmentStep ? "current" : "waiting"}>{index < alignmentStep ? "✓ " : ""}{alignmentStageLabel(step)}</li>)}</ol></div>}
+          {alignmentBusy && <div className="room-alignment-progress" role="status"><progress aria-label="Current camera alignment step" max={100} value={alignmentPercent} /><div><strong>{alignment?.state === "QUEUED" ? "Waiting for the camera localizer" : alignmentStep >= 0 ? `Step ${alignmentStep + 1} of ${alignmentSteps.length} · ${alignmentStageLabel(alignment?.stage || "")}` : "Locating camera in the room"}</strong><span>{alignment ? `${duration(alignmentElapsed)} elapsed${measuredProgress?.startedAt ? ` · ${duration(stageElapsed)} in this step` : ""}` : "Sending one camera frame"}</span>{countedProgress ? <span>{measuredProgress!.completed!.toLocaleString("en-US")} / {measuredProgress!.total!.toLocaleString("en-US")} {measuredProgress!.unit}{alignmentPercent !== undefined ? ` · ${alignmentPercent.toFixed(0)}% of this step` : ""}</span> : <span>{measuredProgress?.activity || "Processing this step; its percentage is not available."}</span>}{processorText && <span className="room-alignment-processor">{processorText}</span>}{alignment && alignmentElapsed > 20 && <span>Keep the camera fixed. You can stay on this page while background matching runs.</span>}</div><button onClick={() => stopAlignment(true)}>Stop alignment</button><ol className="room-alignment-steps" aria-label="Camera alignment steps">{alignmentSteps.map((step, index) => <li key={step} data-state={index < alignmentStep ? "done" : index === alignmentStep ? "current" : "waiting"}>{index < alignmentStep ? "✓ " : ""}{alignmentStageLabel(step)}</li>)}</ol></div>}
           {alignment && !alignmentBusy && <p className={alignment.state === "APPLIED" ? "room-success" : alignment.state === "FAILED" ? "room-notice" : "room-help"} role="status">{alignment.state === "APPLIED" ? "Camera located. Automatic room positioning is available." : alignment.state === "CANCELLED" ? "Camera alignment stopped. No result will start tracking." : alignment.state === "FAILED" ? <>{failureText(alignment)}{alignment.errorCode && alignment.error && <small className="room-alignment-detail">Detail: {alignment.error}</small>}</> : alignmentStageLabel(alignment.stage)}</p>}
           {alignment?.state === "FAILED" && !alignmentBusy && <p className="room-help">Leave the camera fixed, step out of its view, and retry with the room background unobstructed. Show textured furniture or wall details present in the original capture; changing screen contents and people cannot anchor the camera. After alignment, return to the view. Keep feet visible for floor-based positions; hidden feet require a usable body-depth estimate.</p>}
           {!cameraRunning && !lhc && <p className="room-help">Start the camera to locate it in the room.</p>}{frozen && <p className="room-help">{autoLocate ? "Finish manual calibration or return to automatic alignment below." : "Finish matching the floor points below."}</p>}

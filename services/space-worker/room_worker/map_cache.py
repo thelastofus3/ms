@@ -34,6 +34,22 @@ ALIKED_KEYPOINTS = 2048
 ALIKED_RESIZE = 1024
 
 
+def aliked_resize():
+    """Long side ALIKED runs at: 1024 px, or ROOM_LOCALIZER_ALIKED_RESIZE (the LHC processor fallback uses 512: at 1024 one
+    forward pass alone needs ~1 GB on the processor, at 512 ~0.25 GB)."""
+    try:
+        value = int(os.environ.get("ROOM_LOCALIZER_ALIKED_RESIZE", ALIKED_RESIZE))
+    except ValueError:
+        return ALIKED_RESIZE
+    return min(2048, max(320, value))
+
+
+def aliked_name(resize=None):
+    """Cache folder (and `<name>.json` completion marker) of ALIKED features at one size: features of different sizes never mix."""
+    resize = resize or aliked_resize()
+    return "aliked" if resize == ALIKED_RESIZE else f"aliked-{resize}"
+
+
 def error(message, code="MAP_UNAVAILABLE"):
     from .localizer import LocalizationError
     return LocalizationError(message, code)
@@ -181,7 +197,7 @@ def status(root, attempt):
         return None
     if not (folder / "ready.json").is_file():
         return None
-    return "full" if (folder / "aliked.json").is_file() else "sift"
+    return "full" if (folder / f"{aliked_name()}.json").is_file() else "sift"
 
 
 def build(attempt, root=None, progress=None, check=None, with_aliked=False, models=None):
@@ -211,7 +227,7 @@ def build(attempt, root=None, progress=None, check=None, with_aliked=False, mode
             if stale.name != key and not stale.name.startswith("."):
                 shutil.rmtree(stale, ignore_errors=True)
         LOGGER.info("Room map cache ready for %s/%s", attempt.parent.name, attempt.name)
-    if with_aliked and not (final / "aliked.json").is_file():
+    if with_aliked and not (final / f"{aliked_name()}.json").is_file():
         build_aliked(MapCache(final, attempt), models, progress, check)
     evict(root, cap_bytes(), keep={attempt.parent.name})
     return final
@@ -272,9 +288,9 @@ def remove_partial_files(folder):
 
 def build_aliked(cache, models, progress, check):
     """Resumable: views already extracted by an earlier (preempted) build or by requests are read, not extracted again."""
-    remove_partial_files(cache.folder / "aliked")
+    remove_partial_files(cache.folder / aliked_name())
     subset = [int(cache.image_ids[i]) for i in diverse_subset(cache.centers, cache.forwards)]
-    missing = [image_id for image_id in subset if not (cache.folder / "aliked" / f"{image_id}.npz").is_file()]
+    missing = [image_id for image_id in subset if not (cache.folder / aliked_name() / f"{image_id}.npz").is_file()]
     if missing and models is None:
         from .localizer_engine import load_models
         models = load_models()
@@ -283,7 +299,7 @@ def build_aliked(cache, models, progress, check):
         check()
         cache.aliked(image_id, models)
         progress(done + index + 1, len(subset), "room views", "Preparing learned room features")
-    write_json(cache.folder / "aliked.json", {"views": len(subset), "builtAt": int(time.time() * 1000)})
+    write_json(cache.folder / f"{aliked_name()}.json", {"views": len(subset), "builtAt": int(time.time() * 1000)})
 
 
 class MapCache:
@@ -333,7 +349,7 @@ class MapCache:
 
     def aliked(self, image_id, models):
         """Cached ALIKED features of one reference view; extracted (and cached) on first use."""
-        path = self.folder / "aliked" / f"{image_id}.npz"
+        path = self.folder / aliked_name() / f"{image_id}.npz"
         if path.is_file():
             try:
                 with np.load(path, allow_pickle=False) as data:

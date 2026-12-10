@@ -5,6 +5,7 @@ the localizer engine on the room's attempt directory with the map cache on the d
 <dir>/progress.json and leaves <dir>/result.json: {"result": ...} or {"error": {code, message, diagnostics}}, both with timings.
 <dir>/stop cancels it. Afterwards, while the card is still ours, it completes the room's map cache (SIFT + the ALIKED subset), so
 the next alignment of that room is warm; a complete cache is left alone, and <dir>/stop (another alignment is queued) ends it.
+The same job also runs on the dispatcher's own processor when the card is busy (localize_dispatch.process_cpu).
 Usage: python -m room_worker.localize_job <dir>
 """
 import json
@@ -29,8 +30,8 @@ def write(path, value):
 class FileLease:
     """The job's side of an alignment lease: the dispatcher renews the real one and stops the job when it is lost or cancelled."""
 
-    def __init__(self, work, expires_at):
-        self.work = Path(work)
+    def __init__(self, work, expires_at, lifetime=600.):
+        self.work, self.lifetime = Path(work), float(lifetime)
         self.claimed = time.monotonic()
         self.expires = self.deadline = self.claimed + max(0., float(expires_at) - time.time())
         self.budget_seconds = self.deadline_at = None
@@ -47,7 +48,7 @@ class FileLease:
         if time.monotonic() >= self.deadline:
             if self.budget_seconds and self.deadline < self.expires:
                 raise loc.LocalizationError(f"Automatic alignment did not finish within {self.budget_seconds:g} seconds. Show more of the room background and retry.", "WORKER_TIMEOUT")
-            raise loc.LocalizationError("Automatic alignment timed out after ten minutes. Show more of the room background and retry.", "WORKER_TIMEOUT")
+            raise loc.LocalizationError(loc.timed_out_message(self.lifetime), "WORKER_TIMEOUT")
 
     def close(self):
         if self.current:
@@ -120,7 +121,7 @@ def run(work):
     for name in ("result.json", "progress.json"):
         (work / name).unlink(missing_ok=True)
     request = json.loads((work / "request.json").read_text())
-    lease = FileLease(work, request["expiresAt"])
+    lease = FileLease(work, request["expiresAt"], request.get("lifetime", 600.))
     engine = None
     try:
         from .localizer_engine import METHODS, Engine, default_threads
@@ -143,12 +144,19 @@ def run(work):
         if engine and limit > 0:
             prewarm(engine, Path(request["attempt"]), limit, work)
     finally:
-        if engine:
+        if engine and engine.pool is not None:
             engine.pool.shutdown(wait=False, cancel_futures=True)
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    adjust = os.environ.get("ROOM_LOCALIZER_OOM_SCORE_ADJ")
+    if adjust:
+        # The processor fallback on a shared tenant: if memory runs out, this job (and its map-cache child) goes, not the web site.
+        try:
+            Path("/proc/self/oom_score_adj").write_text(adjust)
+        except OSError:
+            pass
     run(sys.argv[1])
 
 

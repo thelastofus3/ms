@@ -17,7 +17,7 @@ export type LocalizationMethod = "sift_pnp" | "aliked_lightglue_pnp" | "apriltag
 /** "self_fitted": focal length and distortion estimated from the one localization frame (uncertain). */
 export type IntrinsicsSource = "self_fitted" | "supplied" | "floor_points";
 export type AlignmentErrorCode = "NO_MATCH" | "INSUFFICIENT_INLIERS" | "AMBIGUOUS_POSE" | "INTRINSICS_MISSING" | "SCENE_MISMATCH" | "CAMERA_MOVING" | "FRAME_STALE" | "WORKER_TIMEOUT"
-  | "MAP_UNAVAILABLE" | "INVALID_FRAME" | "CALIBRATION_CHANGED" | "CANCELLED" | "WORKER_ERROR" | "GPU_BUSY";
+  | "MAP_UNAVAILABLE" | "INVALID_FRAME" | "CALIBRATION_CHANGED" | "CANCELLED" | "WORKER_ERROR" | "GPU_BUSY" | "SERVER_BUSY";
 export type AlignmentStatus = "queued" | "loading_map" | "extracting" | "matching" | "estimating_pose" | "validating" | "localized" | "applied" | "failed" | "timeout" | "cancelled";
 /** Localizer numbers for a result, or for the best rejected hypothesis of a failure. `overlay` rows are [u, v, uProjected, vProjected], normalised 0-1. */
 export type AlignmentDiagnostics = { method?: LocalizationMethod; inliers?: number; matches?: number; inlierRatio?: number; reprojectionRmsePx?: number;

@@ -17,6 +17,7 @@ const errors: Record<AlignmentErrorCode, ErrorText> = {
   CANCELLED: { title: "Localization stopped", action: "No result was applied. Start it again when the camera is ready." },
   WORKER_ERROR: { title: "The localizer stopped unexpectedly", action: "Retry. If it repeats, the camera localizer service needs attention (check its logs)." },
   GPU_BUSY: { title: "The server's graphics card is busy", action: "A room or avatar build (or other work) is using it. Try again later, or locate the camera with four floor points." },
+  SERVER_BUSY: { title: "The server is too busy to locate the camera now", action: "Its graphics card is in use and too little memory is free to run the alignment on its processor. Try again in a few minutes, or locate the camera with four floor points." },
 };
 export const ERROR_CODES = Object.keys(errors) as AlignmentErrorCode[];
 const unknownError: ErrorText = { title: "The camera could not be located", action: "Show more background from the reconstructed room and retry, or use manual camera calibration." };
@@ -66,6 +67,21 @@ export function clientDeadline(alignment: Pick<CameraAlignment, "createdAt" | "d
   const deadline = alignment.deadlineAt ? Date.parse(alignment.deadlineAt) : NaN, created = Date.parse(alignment.createdAt);
   if (!Number.isFinite(deadline)) return sentAt + fallbackMs;
   return (Number.isFinite(created) ? sentAt + Math.max(0, deadline - created) : deadline) + clientGraceMs;
+}
+/**
+ * While the server's graphics card is busy, the LHC localizer runs the alignment on the server's processor (progress.device "cpu"),
+ * which takes minutes: say so, with the time left until the server's deadline. null for a normal run.
+ */
+export function processorNotice(alignment: Pick<CameraAlignment, "device" | "progress" | "deadlineAt"> | null | undefined, now: number) {
+  if (!alignment || (alignment.device ?? alignment.progress?.device) !== "cpu") return null;
+  const deadline = Date.parse(alignment.deadlineAt ?? ""), minutes = Number.isFinite(deadline) ? Math.max(1, Math.ceil((deadline - now) / 60000)) : null;
+  return `Running on the server processor because the graphics card is busy${minutes ? ` — can take up to ~${minutes} min` : ""}. You can stay on this page while it runs.`;
+}
+/** Whether a running alignment of this room (`GET .../alignments/active`) is the one this camera would start: same saved camera (or the same name for a new one) and live size. */
+export function sameAlignmentTarget(active: Pick<CameraAlignment, "cameraId" | "name" | "imageWidth" | "imageHeight">, target: { cameraId: string | null; name: string; width: number; height: number; anySize?: boolean }) {
+  if ((active.cameraId ?? null) !== target.cameraId) return false;
+  if (target.cameraId === null && (active.name ?? "").trim() !== target.name.trim()) return false;
+  return !!target.anySize || active.imageWidth === target.width && active.imageHeight === target.height;
 }
 /** The text for a failed alignment: the coded title and action, else the service's free text (older services). */
 export function failureText(alignment: Pick<CameraAlignment, "errorCode" | "error" | "state">) {

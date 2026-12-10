@@ -9,6 +9,7 @@
 #   bash deploy/lhc/lhc.sh update    git pull + build + restart
 #   bash deploy/lhc/lhc.sh gpu-setup one-time: env + model weights of the reconstruction/avatar workers (GPU batch jobs)
 #   bash deploy/lhc/lhc.sh localizer-setup  only the camera-alignment weights (ALIKED + LightGlue) into the models dir
+#   bash deploy/lhc/lhc.sh localizer-probe <room job id> <frame.jpg> [--repeat 2] [--methods ...]  time + peak RSS of a processor alignment
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -29,6 +30,9 @@ GPU_DIR="$DATA/gpu"
 GPU_STATE="/state/$(basename "$DATA")"
 # Camera alignment needs several CPUs and GBs, this tenant has 1 CPU and 2 GB beside the web site: room-localizer here is only the
 # dispatcher (room_worker/localize_dispatch.py), the matching runs in a GPU batch job (localize_job.py). GPU_LOCALIZER=no turns it off.
+# When the card is busy (other tenants hold its memory) the same job runs here on the processor: nice 19, one thread, ~0.8 GB peak, up to
+# ROOM_LOCALIZER_CPU_TIMEOUT_S (1200 s); it refuses (SERVER_BUSY) below ROOM_LOCALIZER_CPU_MIN_FREE_MB (900) of free tenant memory.
+# ROOM_LOCALIZER_DEVICE in ms.env: auto (default), gpu (never the processor) or cpu (never the card).
 GPU_WORKERS="room-worker room-progress avatar-worker room-localizer"
 LOCALIZER_WEIGHTS="aliked-n16.pth aliked_lightglue_v0-1_arxiv.pth"
 
@@ -408,7 +412,10 @@ case "${1:-}" in
   update)  load_env; git -C "$REPO" pull --ff-only; cmd_build; cmd_stop; cmd_start ;;
   gpu-setup) load_env; cmd_gpu_setup ;;
   localizer-setup) load_env; cmd_localizer_setup ;;
-  logs)    [ -n "${2:-}" ] || die "Usage: bash $SELF logs <postgres|minio|room-api|avatar-photos|nginx|${GPU_WORKERS// /|}>"
+  localizer-probe) load_env; gpu_vars; shift
+           # The dispatcher's environment (map cache shared with it, so a second run is warm); writes nothing to the database or storage.
+           env "${GPU_VARS[@]}" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$GPU_ENV/bin/python" "$REPO/services/space-worker/tests/localizer_cpu_probe.py" "$@" ;;
+  logs)   [ -n "${2:-}" ] || die "Usage: bash $SELF logs <postgres|minio|room-api|avatar-photos|nginx|${GPU_WORKERS// /|}>"
            tail -n 100 -f "$RUN/logs/$2.log" ;;
-  *)       sed -n '2,11p' "$SELF"; exit 1 ;;
+  *)       sed -n '2,12p' "$SELF"; exit 1 ;;
 esac

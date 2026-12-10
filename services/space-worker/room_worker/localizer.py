@@ -52,7 +52,7 @@ MAX_FRAME_BYTES = 2 * 1024 * 1024
 
 CODES = ("NO_MATCH", "INSUFFICIENT_INLIERS", "AMBIGUOUS_POSE", "INTRINSICS_MISSING", "SCENE_MISMATCH", "CAMERA_MOVING", "FRAME_STALE",
          "WORKER_TIMEOUT", "MAP_UNAVAILABLE", "INVALID_FRAME", "CALIBRATION_CHANGED", "CANCELLED", "WORKER_ERROR",
-         "GPU_BUSY")
+         "GPU_BUSY", "SERVER_BUSY")
 WORKER_ERROR_MESSAGE = "Automatic alignment could not complete. Show more static room background and retry; use manual floor matching if its camera map is unavailable."
 
 
@@ -162,17 +162,28 @@ def floor_homography(geometry, floor_y, width, height):
     return homography.flatten().tolist()
 
 
+def expiry(job):
+    """When the alignment expires (expires_at, V16: ten minutes after creation unless a processor run extended it)."""
+    return job.get("expires_at") or job["created_at"] + dt.timedelta(minutes=10)
+
+
+def timed_out_message(seconds):
+    return "Automatic alignment timed out after " + (f"{seconds / 60:.0f} minutes" if seconds >= 90 else f"{seconds:g} seconds")         + ". Show more of the room background and retry."
+
+
 class AlignmentLease:
     def __init__(self, job):
         self.job = job
-        remaining = (job["created_at"] + dt.timedelta(minutes=10) - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        now = dt.datetime.now(dt.timezone.utc)
+        remaining = (expiry(job) - now).total_seconds()
         self.deadline = time.monotonic() + max(0, remaining)
+        self.lifetime = (expiry(job) - job["created_at"]).total_seconds()
         self.stopped = threading.Event()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
         self.last_progress = 0.
         # Per-stage durations in ms; a stage entered again (early pose checks) accumulates. Dict order = first entry order.
-        self.timings = {"queued": max(0, int((600 - remaining) * 1000))}
+        self.timings = {"queued": max(0, int((now - job["created_at"]).total_seconds() * 1000))}
         self.current = None
         self.claimed, self.expires, self.budget_seconds, self.deadline_at = time.monotonic(), self.deadline, None, None
 
@@ -181,6 +192,13 @@ class AlignmentLease:
         self.deadline = min(self.expires, self.claimed + seconds)
         self.budget_seconds = seconds
         self.deadline_at = int((time.time() + self.deadline - time.monotonic()) * 1000)
+
+    def extend_to(self, expires_at):
+        """A longer life the database granted (`extend`): the deadline moves with it."""
+        self.job["expires_at"] = expires_at
+        self.lifetime = (expires_at - self.job["created_at"]).total_seconds()
+        self.expires = time.monotonic() + max(0, (expires_at - dt.datetime.now(dt.timezone.utc)).total_seconds())
+        self.deadline = self.expires if not self.budget_seconds else min(self.expires, self.claimed + self.budget_seconds)
 
     def __enter__(self):
         self.thread.start()
@@ -194,7 +212,7 @@ class AlignmentLease:
         if time.monotonic() >= self.deadline:
             if self.budget_seconds and self.deadline < self.expires:
                 raise LocalizationError(f"Automatic alignment did not finish within {self.budget_seconds:g} seconds. Show more of the room background and retry.", "WORKER_TIMEOUT")
-            raise LocalizationError("Automatic alignment timed out after ten minutes. Show more of the room background and retry.", "WORKER_TIMEOUT")
+            raise LocalizationError(timed_out_message(self.lifetime), "WORKER_TIMEOUT")
         if self.stopped.is_set():
             raise LocalizationError("Camera alignment was cancelled, or the room setup changed. Retry against the current saved room.", "CANCELLED")
 
@@ -202,9 +220,9 @@ class AlignmentLease:
         while not self.done.is_set():
             try:
                 with connect() as db:
-                    updated = db.execute("""UPDATE room_camera_alignments SET lease_until=LEAST(now()+interval '120 seconds',created_at+interval '10 minutes')
+                    updated = db.execute("""UPDATE room_camera_alignments SET lease_until=LEAST(now()+interval '120 seconds',expires_at)
                         WHERE id=%s AND lease_token=%s AND state='RUNNING' AND lease_until>now()
-                        AND created_at>now()-interval '10 minutes' RETURNING id""", (self.job["id"], self.job["lease_token"])).fetchone()
+                        AND expires_at>now() RETURNING id""", (self.job["id"], self.job["lease_token"])).fetchone()
                 if not updated:
                     self.stopped.set()
                     return
@@ -228,7 +246,7 @@ class AlignmentLease:
         with connect() as db:
             updated = db.execute("""UPDATE room_camera_alignments SET stage=%s,progress=%s,timings=%s,updated_at=now()
                 WHERE id=%s AND lease_token=%s AND state='RUNNING' AND lease_until>now()
-                AND created_at>now()-interval '10 minutes' RETURNING id""", (name, Jsonb({"startedAt": now, "updatedAt": now, **self.deadline_field()}), Jsonb(self.timings),
+                AND expires_at>now() RETURNING id""", (name, Jsonb({"startedAt": now, "updatedAt": now, **self.deadline_field()}), Jsonb(self.timings),
                                                                              self.job["id"], self.job["lease_token"])).fetchone()
         if not updated:
             self.stopped.set()
@@ -760,11 +778,11 @@ def remove_frame(storage, alignment):
 def expire_and_clean(storage):
     with connect() as db:
         db.execute("""UPDATE room_camera_alignments SET state='FAILED',stage='failed',
-            error=CASE WHEN created_at<=now()-interval '10 minutes' THEN 'Automatic alignment expired after ten minutes. Retry with a wider room view.'
+            error=CASE WHEN expires_at<=now() THEN 'Automatic alignment expired before it finished. Retry with a wider room view.'
             ELSE 'The camera alignment worker did not finish in time. Retry automatic alignment.' END,
             error_code='WORKER_TIMEOUT',
             lease_token=NULL,lease_until=NULL,result=NULL,updated_at=now()
-            WHERE (state IN ('QUEUED','RUNNING','READY') AND created_at<=now()-interval '10 minutes')
+            WHERE (state IN ('QUEUED','RUNNING','READY') AND expires_at<=now())
                OR (state='RUNNING' AND (lease_until IS NULL OR lease_until<=now()))""")
         frames = db.execute("""SELECT id,frame_key FROM room_camera_alignments
             WHERE state IN ('READY','FAILED','CANCELLED','APPLIED') AND frame_deleted_at IS NULL
@@ -776,12 +794,12 @@ def expire_and_clean(storage):
 def claim():
     with connect() as db:
         job = db.execute("""SELECT * FROM room_camera_alignments WHERE state='QUEUED'
-            AND created_at>now()-interval '10 minutes' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
+            AND expires_at>now() ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED""").fetchone()
         if not job:
             return None
         token = uuid.uuid4()
         db.execute("""UPDATE room_camera_alignments SET state='RUNNING',stage='load_room_map',error=NULL,
-            lease_token=%s,lease_until=LEAST(now()+interval '120 seconds',created_at+interval '10 minutes'),updated_at=now() WHERE id=%s""", (token, job["id"]))
+            lease_token=%s,lease_until=LEAST(now()+interval '120 seconds',expires_at),updated_at=now() WHERE id=%s""", (token, job["id"]))
         job["lease_token"] = token
         return job
 
@@ -807,9 +825,10 @@ def save_result(job, result, timings):
     diagnostics = result.pop("diagnostics", None)
     with connect() as db:
         updated = db.execute("""UPDATE room_camera_alignments a SET state='READY',stage='complete',result=%s,diagnostics=%s,timings=%s,
-            error=NULL,error_code=NULL,lease_token=NULL,lease_until=NULL,updated_at=now()
+            error=NULL,error_code=NULL,lease_token=NULL,lease_until=NULL,updated_at=now(),
+            expires_at=GREATEST(a.expires_at,LEAST(a.created_at+interval '60 minutes',now()+interval '5 minutes'))
             WHERE a.id=%s AND a.lease_token=%s AND a.state='RUNNING' AND a.lease_until>now()
-            AND a.created_at>now()-interval '10 minutes'
+            AND a.expires_at>now()
             AND EXISTS (SELECT 1 FROM room_versions v WHERE v.job_id=a.job_id AND v.version=a.scene_version AND v.ready
                 AND v.manifest_key=a.manifest_key AND v.version=(SELECT max(version) FROM room_versions WHERE job_id=a.job_id))
             RETURNING a.id""", (Jsonb(result), Jsonb(diagnostics), Jsonb(timings), job["id"], job["lease_token"])).fetchone()
@@ -834,6 +853,18 @@ def process_alignment(storage, job, lease, engine=None):
             result = register_image(attempt, image_path, manifest, live_size, temporary, lease)
     lease.check()
     save_result(job, result, lease.close())
+
+
+def extend(job, seconds, cap_minutes=55):
+    """Gives a running alignment `seconds` more life (a processor run takes longer than the GPU's ten minutes), never past
+    `cap_minutes` after its creation (frames older than an hour are swept). Returns the new expires_at, None when the lease is gone."""
+    with connect() as db:
+        row = db.execute("""UPDATE room_camera_alignments SET expires_at=GREATEST(expires_at,LEAST(created_at+make_interval(mins=>%s),
+                now()+make_interval(secs=>%s))),lease_until=LEAST(now()+interval '120 seconds',GREATEST(expires_at,LEAST(created_at+make_interval(mins=>%s),
+                now()+make_interval(secs=>%s)))),updated_at=now()
+            WHERE id=%s AND lease_token=%s AND state='RUNNING' AND lease_until>now() AND expires_at>now() RETURNING expires_at""",
+            (int(cap_minutes), float(seconds), int(cap_minutes), float(seconds), job["id"], job["lease_token"])).fetchone()
+    return row["expires_at"] if row else None
 
 
 def fail(job, code, message, diagnostics=None, timings=None):

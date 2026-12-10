@@ -36,8 +36,9 @@ POSE_ERROR = "The camera pose could not be estimated reliably. Show a wider room
 
 
 def device_name(torch):
-    """ROOM_LOCALIZER_DEVICE: cpu (default), cuda, or auto (the card when one is visible, as in an LHC batch job)."""
+    """ROOM_LOCALIZER_DEVICE: cpu (default), cuda (or gpu), or auto (the card when one is visible, as in an LHC batch job)."""
     wanted = os.environ.get("ROOM_LOCALIZER_DEVICE", "cpu").strip().lower()
+    wanted = "cuda" if wanted == "gpu" else wanted
     if wanted == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
     return wanted if wanted in ("cpu", "cuda") else "cpu"
@@ -53,6 +54,12 @@ class Models:
         from lightglue import ALIKED, LightGlue
         from lightglue.utils import load_image
         torch.set_num_threads(threads)
+        if threads == 1:
+            # The LHC processor fallback: one core and a task limit, so no inter-op pool either.
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
         torch.hub.set_dir(str(weights["aliked"].parent.parent))
         self.torch, self.load_image, self.device = torch, load_image, torch.device(device_name(torch))
         self.extractor = ALIKED(max_num_keypoints=map_cache.ALIKED_KEYPOINTS).eval().to(self.device)
@@ -61,8 +68,9 @@ class Models:
         LOGGER.info("Camera localizer models loaded (ALIKED + LightGlue on %s, %s CPU threads)", self.device, threads)
 
     def features(self, path):
+        # The extractor works at aliked_resize() (1024 px; 512 on the processor fallback), keypoints come back in the frame's own pixels.
         with self.torch.inference_mode():
-            return self.extractor.extract(self.load_image(path).to(self.device), resize=map_cache.ALIKED_RESIZE)
+            return self.extractor.extract(self.load_image(path).to(self.device), resize=map_cache.aliked_resize())
 
     def extract(self, path):
         features = self.features(path)
@@ -168,10 +176,15 @@ class Engine:
         self.maps = collections.OrderedDict()
         self.sift = None
         self.pool = None
+        # ROOM_LOCALIZER_INLINE_SOLVER=1 (the LHC processor fallback): PnP runs in this process, no second interpreter
+        # (~150 MB and more tasks against the tenant's limits); the dispatcher's own deadline kills the whole job instead.
+        self.inline = os.environ.get("ROOM_LOCALIZER_INLINE_SOLVER") == "1"
         self.reset_pool()
 
     # Solver process -----------------------------------------------------------------------------------------------
     def reset_pool(self):
+        if self.inline:
+            return
         if self.pool is not None:
             for process in list(getattr(self.pool, "_processes", {}).values()):
                 try:
@@ -190,6 +203,15 @@ class Engine:
     def call(self, function, arguments, lease, timeout):
         """Runs `function` in the solver process; deadline or cancellation kills the process (a fresh one replaces it)."""
         lease.check()
+        if self.inline:
+            try:
+                result = function(*arguments)
+            except loc.LocalizationError:
+                raise
+            except Exception as error:
+                raise loc.LocalizationError(POSE_ERROR, "WORKER_ERROR") from error
+            lease.check()
+            return result
         limit = min(lease.deadline, time.monotonic() + timeout)
         future = self.pool.submit(function, *arguments)
         while True:
@@ -223,7 +245,7 @@ class Engine:
         key = map_cache.cache_key(attempt)
         folder = map_cache.directory(self.root, attempt, key)
         ready = (folder / "ready.json").is_file()
-        state = "warm" if ready and (tuple(methods) == ("sift_pnp",) or (folder / "aliked.json").is_file()) else "cold"
+        state = "warm" if ready and (tuple(methods) == ("sift_pnp",) or (folder / f"{map_cache.aliked_name()}.json").is_file()) else "cold"
         self.budget(lease, self.warm_seconds if state == "warm" else self.cold_seconds)
         if folder in self.maps and ready:
             self.maps.move_to_end(folder)
@@ -257,6 +279,9 @@ class Engine:
         with Image.open(frame) as image:
             gray = np.ascontiguousarray(np.asarray(image.convert("L"), np.float32) / 255)
         keypoints, descriptors = self.sift.extract(gray)
+        if self.inline:
+            # One alignment per process on the processor fallback: the extractor's buffers go before the learned stage needs memory.
+            self.sift = None
         if len(keypoints) < 30:
             raise loc.LocalizationError("Too few camera background features are visible. Show more textured room surfaces and retry.", "NO_MATCH")
         return np.asarray(keypoints[:, :2], float), map_cache.normalized(descriptors)
@@ -368,7 +393,8 @@ class Engine:
         by_verified = sorted(((c[0], name(i)) for i, c in counts.items() if c[0]), reverse=True)[:4]
         by_raw = sorted(((c[1], name(i)) for i, c in counts.items() if c[1]), reverse=True)[:16]
         # Only finished per-view files ("<image id>.npz"); hidden ".<id>.<pid>.tmp.npz" files are writes in progress or leftovers.
-        cached = sorted(path.stem for path in (cache.folder / "aliked").glob("[0-9]*.npz") if path.stem.isdigit())             if (cache.folder / "aliked.json").is_file() else []
+        cached = sorted(path.stem for path in (cache.folder / map_cache.aliked_name()).glob("[0-9]*.npz") if path.stem.isdigit()) \
+            if (cache.folder / f"{map_cache.aliked_name()}.json").is_file() else []
         pool = sorted(name(int(i)) for i in cached if int(i) in cache.index) or sorted(str(value) for value in cache.names)
         spread = pool[::max(1, len(pool) // 32)]
         return list(dict.fromkeys([n for _, n in by_verified] + [n for _, n in by_raw] + spread + [name(i) for i in ranked]))[:LEARNED_LIMIT]
@@ -388,6 +414,9 @@ class Engine:
         if self.models is None:
             raise loc.LocalizationError("Learned camera matching is unavailable in this localizer.", "WORKER_ERROR")
         lease.stage("match_room")
+        if self.inline:
+            import gc
+            gc.collect()
         query = self.models.features(frame)
         query_pixels = query["keypoints"][0].cpu().numpy()
         scale = float(np.linalg.norm(np.asarray(manifest["worldFromReconstruction"], dtype=float).reshape(4, 4, order="F")[:3, 0]))

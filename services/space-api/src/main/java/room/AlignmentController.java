@@ -31,9 +31,10 @@ public class AlignmentController {
     private static final java.util.regex.Pattern FRAME_ID=java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1,128}");
     private static final Map<String,String> STAGES=Map.of("load_room_map","loading_map","extract_features","extracting","match_room","matching",
             "estimate_pose","estimating_pose","validate_pose","validating");
-    /** The worker publishes its warm/cold processing budget in progress.deadlineAt (epoch ms); the ten-minute expiry stays the upper bound. */
-    static java.time.Instant deadlineAt(java.time.Instant created,JsonNode progress) {
-        var expiry=created.plusSeconds(600);var budget=progress==null ? null:progress.path("deadlineAt");
+    /** The worker publishes its warm/cold processing budget in progress.deadlineAt (epoch ms); the alignment's expiry stays the upper bound. */
+    static java.time.Instant deadlineAt(java.time.Instant created,JsonNode progress) { return deadlineAt(created,created.plusSeconds(600),progress); }
+    static java.time.Instant deadlineAt(java.time.Instant created,java.time.Instant expiry,JsonNode progress) {
+        var budget=progress==null ? null:progress.path("deadlineAt");
         if(budget==null || !budget.isIntegralNumber() || budget.asLong()<=created.toEpochMilli() || budget.asLong()>=expiry.toEpochMilli())return expiry;
         return java.time.Instant.ofEpochMilli(budget.asLong());
     }
@@ -68,15 +69,17 @@ public class AlignmentController {
         var result=new LinkedHashMap<String,Object>();result.put("id",row.get("id"));result.put("state",row.get("state"));
         result.put("stage",row.get("stage"));result.put("error",row.get("error"));String code=(String)row.get("error_code");result.put("errorCode",code);
         result.put("status",publicStatus((String)row.get("state"),(String)row.get("stage"),code));
-        var created=((Timestamp)row.get("created_at")).toInstant();result.put("createdAt",created.toString());
-        result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());result.put("deadlineAt",created.plusSeconds(600).toString());
+        var created=((Timestamp)row.get("created_at")).toInstant();result.put("createdAt",created.toString());var expiry=expiry(row);
+        result.put("updatedAt",((Timestamp)row.get("updated_at")).toInstant().toString());result.put("deadlineAt",expiry.toString());result.put("expiresAt",expiry.toString());
+        result.put("cameraId",row.get("camera_id"));result.put("name",row.get("name"));result.put("imageWidth",row.get("image_width"));result.put("imageHeight",row.get("image_height"));
         result.put("frameId",row.get("frame_id"));
         result.put("source",row.getOrDefault("source","browser"));result.put("lhcRoomId",row.get("lhc_room_id"));result.put("lhcCameraId",row.get("lhc_camera_id"));
         result.put("geometryRevision",row.get("geometry_revision"));result.put("ptzStateRevision",row.get("ptz_state_revision"));
         try {
             result.put("ptzPose",row.get("ptz_pose")==null ? null:json.readTree(row.get("ptz_pose").toString()));
             JsonNode progress=row.get("progress")==null ? json.createObjectNode():json.readTree(row.get("progress").toString());
-            result.put("progress",progress);result.put("deadlineAt",deadlineAt(created,progress).toString());
+            result.put("progress",progress);result.put("deadlineAt",deadlineAt(created,expiry,progress).toString());
+            result.put("device",progress.path("device").isTextual() ? progress.path("device").asText():null);
             result.put("timings",row.get("timings")==null ? json.createObjectNode():json.readTree(row.get("timings").toString()));
             JsonNode diagnostics=row.get("diagnostics")==null ? null:json.readTree(row.get("diagnostics").toString());
             if(diagnostics!=null && diagnostics.isNull())diagnostics=null;
@@ -86,6 +89,13 @@ public class AlignmentController {
         }
         catch(java.io.IOException e) { throw new IllegalStateException("Invalid camera progress",e); }
         return result;
+    }
+    /** expires_at (V16): ten minutes after creation unless the localizer extended it for a run on the server's processor. */
+    static java.time.Instant expiry(Map<String,Object> row) {
+        var value=row.get("expires_at");
+        if(value instanceof Timestamp stamp)return stamp.toInstant();
+        if(value instanceof java.time.OffsetDateTime time)return time.toInstant();
+        return ((Timestamp)row.get("created_at")).toInstant().plusSeconds(600);
     }
     private void deleteFrame(Map<String,Object> row) {
         try {
@@ -124,8 +134,8 @@ public class AlignmentController {
     public void sweepFrames() {
         try {
             var now=java.time.Instant.now();
-            for(var job:db.queryForList("SELECT DISTINCT job_id FROM room_camera_alignments WHERE state IN ('QUEUED','RUNNING','READY') AND (created_at<=? OR (state='RUNNING' AND lease_until<=?))",UUID.class,
-                    Timestamp.from(now.minusSeconds(600)),Timestamp.from(now)))
+            for(var job:db.queryForList("SELECT DISTINCT job_id FROM room_camera_alignments WHERE state IN ('QUEUED','RUNNING','READY') AND (expires_at<=? OR (state='RUNNING' AND lease_until<=?))",UUID.class,
+                    Timestamp.from(now),Timestamp.from(now)))
                 expire(job);
             for(var row:db.queryForList("SELECT * FROM room_camera_alignments WHERE frame_deleted_at IS NULL AND (state IN ('FAILED','CANCELLED','APPLIED') OR created_at<=?) ORDER BY created_at LIMIT 500",Timestamp.from(now.minusSeconds(3600))))
                 deleteFrame(row);
@@ -136,12 +146,12 @@ public class AlignmentController {
     private void expire(UUID job) {
         db.queryForList("""
             UPDATE room_camera_alignments a SET state='FAILED',stage='expired',error='Camera alignment expired or its room/camera setup changed. Align automatically again.',
-              error_code=CASE WHEN a.created_at<=now()-interval '10 minutes' OR (a.state='RUNNING' AND a.lease_until<=now()) THEN 'WORKER_TIMEOUT'
+              error_code=CASE WHEN a.expires_at<=now() OR (a.state='RUNNING' AND a.lease_until<=now()) THEN 'WORKER_TIMEOUT'
                 WHEN a.scene_version<>(SELECT version FROM room_versions WHERE job_id=a.job_id ORDER BY version DESC LIMIT 1) THEN 'SCENE_MISMATCH'
                 ELSE 'CALIBRATION_CHANGED' END,
               lease_token=NULL,lease_until=NULL,result=NULL,updated_at=now()
             WHERE a.job_id=? AND a.state IN ('QUEUED','RUNNING','READY') AND (
-              a.created_at<=now()-interval '10 minutes' OR
+              a.expires_at<=now() OR
               (a.state='RUNNING' AND a.lease_until<=now()) OR
               a.scene_version<>(SELECT version FROM room_versions WHERE job_id=a.job_id ORDER BY version DESC LIMIT 1) OR
               (a.camera_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM room_tracking_cameras c WHERE c.id=a.camera_id AND c.job_id=a.job_id AND c.revision=a.camera_revision)))
@@ -205,7 +215,7 @@ public class AlignmentController {
                 if("splat".equals(db.queryForObject("SELECT kind FROM room_jobs WHERE id=?",String.class,job)))
                     throw conflict("This room was imported as a PLY file, so the camera cannot be located automatically. Match four floor points instead.");
                 if(!db.queryForList("SELECT id FROM room_camera_alignments WHERE job_id=? AND state IN ('QUEUED','RUNNING')",job).isEmpty())
-                    throw conflict("A camera alignment is already running. Wait for it or cancel it before retrying.");
+                    throw new ApiErrors.Coded(HttpStatus.CONFLICT,"ALIGNMENT_RUNNING","A camera alignment is already running in this room. Follow it or cancel it before starting another.",true);
                 UUID revision=null;
                 if(body.cameraId()!=null)revision=(UUID)tracking.camera(job,body.cameraId(),true).get("revision");
                 else if(db.queryForObject("SELECT count(*) FROM room_tracking_cameras WHERE job_id=?",Long.class,job)>=16)
@@ -233,6 +243,17 @@ public class AlignmentController {
             cleanupFrames(job);
         }
     }
+    /**
+     * The room's alignment that is still queued or running (one per room), so a page opened again, or another camera slot of the same
+     * room, can follow or cancel it instead of failing to start a second one; {"alignment": null} when there is none.
+     */
+    @GetMapping("/active")
+    public Map<String,Object> active(@PathVariable UUID job,HttpServletRequest request) {
+        ownedJob(job,owner(request),false);expire(job);cleanupFrames(job);
+        var rows=db.queryForList("SELECT * FROM room_camera_alignments WHERE job_id=? AND state IN ('QUEUED','RUNNING') ORDER BY created_at DESC LIMIT 1",job);
+        var result=new HashMap<String,Object>();result.put("alignment",rows.isEmpty() ? null:view(rows.getFirst()));
+        return result;
+    }
     @GetMapping("/{id}")
     public Map<String,Object> status(@PathVariable UUID job,@PathVariable UUID id,HttpServletRequest request) {
         ownedJob(job,owner(request),false);expire(job);cleanupFrames(job);
@@ -256,7 +277,7 @@ public class AlignmentController {
             int version=((Number)row.get("scene_version")).intValue();var scene=tracking.scene(job,owner(request),version,false);
             if("APPLIED".equals(row.get("state")))return tracking.view(tracking.camera(job,(UUID)row.get("applied_camera_id"),false));
             if(!"READY".equals(row.get("state")))throw conflict("Wait for a successful camera alignment before applying it.");
-            if(((Timestamp)row.get("created_at")).getTime()<=System.currentTimeMillis()-600000)throw conflict("Camera alignment expired. Align automatically again.");
+            if(!expiry(row).isAfter(java.time.Instant.now()))throw conflict("Camera alignment expired. Align automatically again.");
             UUID camera=(UUID)row.get("camera_id");String lhcRoom=(String)row.get("lhc_room_id"),lhcCamera=(String)row.get("lhc_camera_id");
             // An LHC camera saved meanwhile (floor points or another alignment) is updated instead of duplicated.
             if(camera==null && lhcCamera!=null)camera=db.queryForList("SELECT id FROM room_tracking_cameras WHERE job_id=? AND lhc_room_id=? AND lhc_camera_id=? FOR UPDATE",job,lhcRoom,lhcCamera)

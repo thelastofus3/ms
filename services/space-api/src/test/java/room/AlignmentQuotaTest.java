@@ -47,7 +47,7 @@ class AlignmentQuotaTest {
         db.execute("CREATE TABLE room_camera_alignments(id uuid PRIMARY KEY,job_id uuid,camera_id uuid,camera_revision uuid,"+
                 "name text,scene_version int,image_width int,image_height int,frame_key text,manifest_key text,state text DEFAULT 'QUEUED',"+
                 "stage text DEFAULT 'queued',error text,progress text,result text,lease_token uuid,lease_until timestamp with time zone,"+
-                "frame_deleted_at timestamp,created_at timestamp DEFAULT now(),updated_at timestamp DEFAULT now(),applied_camera_id uuid,"+
+                "frame_deleted_at timestamp,created_at timestamp DEFAULT now(),expires_at timestamp DEFAULT DATEADD('MINUTE',10,now()),updated_at timestamp DEFAULT now(),applied_camera_id uuid,"+
                 "error_code text,timings text DEFAULT '{}',diagnostics text,frame_id text,source text DEFAULT 'browser',lhc_room_id text,lhc_camera_id text,geometry_revision text,ptz_state_revision text,ptz_pose text)");
         db.execute("CREATE TABLE room_storage_allocations(object_key text PRIMARY KEY,owner text,released_at timestamp)");
         db.update("INSERT INTO room_jobs(id,owner,state) VALUES(?,?,'READY')",job,owner);
@@ -206,6 +206,31 @@ class AlignmentQuotaTest {
         controller.create(job,body(),request);
         assertEquals(allocations,confirmed);
         assertEquals(1,confirmed.size());
+    }
+    @Test void aSecondStartIsACodedConflictAndTheRunningAlignmentCanBeFollowed() throws Exception {
+        assertNull(controller.active(job,request).get("alignment"));
+        var first=controller.create(job,body(),request);
+        var error=assertThrows(ApiErrors.Coded.class,() -> controller.create(job,body(),request));
+        assertEquals("ALIGNMENT_RUNNING",error.code);assertEquals(409,error.getStatusCode().value());
+        @SuppressWarnings("unchecked") var active=(Map<String,Object>)controller.active(job,request).get("alignment");
+        assertEquals(first.get("id"),active.get("id"));assertEquals("Camera",active.get("name"));assertNull(active.get("cameraId"));
+        assertEquals(32,((Number)active.get("imageWidth")).intValue());
+        controller.cancel(job,(UUID)first.get("id"),request);
+        assertNull(controller.active(job,request).get("alignment"));
+    }
+    @Test void aProcessorRunsExtendedExpiryMovesTheDeadlineAndKeepsTheFrame() throws Exception {
+        var view=controller.create(job,body(),request);UUID id=(UUID)view.get("id");
+        var created=java.time.Instant.parse((String)view.get("createdAt"));
+        db.update("UPDATE room_camera_alignments SET state='RUNNING',expires_at=?,created_at=?,progress=? WHERE id=?",java.sql.Timestamp.from(created.plusSeconds(1500)),
+                java.sql.Timestamp.from(created.minusSeconds(700)),"{\"device\":\"cpu\",\"deadlineAt\":"+created.plusSeconds(1400).toEpochMilli()+"}",id);
+        db.update("UPDATE room_camera_alignments SET lease_until=? WHERE id=?",java.sql.Timestamp.from(java.time.Instant.now().plusSeconds(100)),id);
+        var status=controller.status(job,id,request);
+        assertEquals("RUNNING",status.get("state"),"older than ten minutes, but its expiry was extended");
+        assertEquals(created.plusSeconds(1400).truncatedTo(java.time.temporal.ChronoUnit.MILLIS).toString(),status.get("deadlineAt"));
+        assertEquals(created.plusSeconds(1500).toString(),status.get("expiresAt"));
+        assertEquals("cpu",status.get("device"));
+        controller.sweepFrames();
+        assertEquals(1,objects.size(),"a running processor alignment keeps its frame");
     }
     @Test void uncertainFrameWriteRetainsAnUnconfirmedAllocation() throws Exception {
         doAnswer(call -> {objects.put(call.getArgument(0),call.getArgument(1));throw new IllegalStateException("Uncertain frame write");})

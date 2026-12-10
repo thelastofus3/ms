@@ -60,7 +60,8 @@ class DispatchTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         environment = patch.dict(os.environ, {"ROOM_LOCALIZER_WORK": self.folder.name, "ROOM_DATABASE_DSN": "postgresql://rooms:db-secret@x/rooms",
-                                              "ROOM_S3_SECRET_KEY": "s3-secret", "TORCH_HOME": "/models/torch", "ROOM_LOCALIZER_PREWARM_S": "120"})
+                                              "ROOM_S3_SECRET_KEY": "s3-secret", "TORCH_HOME": "/models/torch", "ROOM_LOCALIZER_PREWARM_S": "120",
+                                              "ROOM_LOCALIZER_DEVICE": "gpu"})  # the batch job itself; the processor fallback has its own tests
         environment.start()
         self.addCleanup(environment.stop)
         self.storage, self.calls = FakeStorage(), []
@@ -203,7 +204,7 @@ class GpuSlotTests(unittest.TestCase):
         self.gpu, self.work = temp / "gpu", temp / "work"
         self.gpu.mkdir()
         environment = patch.dict(os.environ, {"ROOM_GPU_BATCH": str(self.gpu), "ROOM_GPU_STATE": str(temp), "ROOM_LOCALIZER_WORK": str(self.work),
-                                              "ROOM_LOCALIZER_GPU_WAIT_S": "1.5"})
+                                              "ROOM_LOCALIZER_GPU_WAIT_S": "1.5", "ROOM_LOCALIZER_DEVICE": "gpu"})
         environment.start()
         self.addCleanup(environment.stop)
 
@@ -290,7 +291,7 @@ class EndToEndTests(unittest.TestCase):
         frame = temp / "frame.jpg"
         Image.new("RGB", (640, 480), (90, 90, 90)).save(frame, "JPEG")
         environment = {"ROOM_GPU_BATCH": str(gpu), "ROOM_GPU_STATE": str(state), "ROOM_LOCALIZER_WORK": str(temp / "work"),
-                       "ROOM_LOCALIZER_PREWARM_S": "0", "ROOM_LOCALIZER_DEVICE": "cpu", "ROOM_S3_SECRET_KEY": "s3-secret"}
+                       "ROOM_LOCALIZER_PREWARM_S": "0", "ROOM_LOCALIZER_DEVICE": "gpu", "ROOM_S3_SECRET_KEY": "s3-secret"}
         lab = FakeLab(gpu, state)
         lab.start()
         self.addCleanup(lab.done.set)

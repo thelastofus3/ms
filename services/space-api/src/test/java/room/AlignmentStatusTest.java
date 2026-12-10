@@ -40,4 +40,15 @@ class AlignmentStatusTest {
         assertEquals(created.plusSeconds(600),AlignmentController.deadlineAt(created,json.readTree("{\"deadlineAt\":"+created.plusSeconds(900).toEpochMilli()+"}")));
         assertEquals(created.plusSeconds(600),AlignmentController.deadlineAt(created,json.readTree("{\"deadlineAt\":\"soon\"}")));
     }
+
+    @Test
+    void anExtendedExpiryAllowsALongerProcessorBudget() throws Exception {
+        var json=new ObjectMapper();var created=java.time.Instant.parse("2026-12-06T10:00:00Z");var expiry=created.plusSeconds(1300);
+        assertEquals(created.plusSeconds(1250),AlignmentController.deadlineAt(created,expiry,json.readTree("{\"deadlineAt\":"+created.plusSeconds(1250).toEpochMilli()+"}")));
+        assertEquals(expiry,AlignmentController.deadlineAt(created,expiry,json.readTree("{}")));
+        var row=new java.util.HashMap<String,Object>();row.put("created_at",java.sql.Timestamp.from(created));
+        assertEquals(created.plusSeconds(600),AlignmentController.expiry(row));
+        row.put("expires_at",java.sql.Timestamp.from(expiry));
+        assertEquals(expiry,AlignmentController.expiry(row));
+    }
 }
